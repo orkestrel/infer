@@ -9,6 +9,7 @@ import {
 	createSchemaMask,
 	createSpeculator,
 	isInferError,
+	KernelForward,
 	Sampler,
 	Speculator,
 } from '@src/core'
@@ -22,7 +23,9 @@ import {
 	collectDrafterGeneration,
 	collectGeneration,
 	createBackboneOptions,
+	createRecordingForward,
 	createRoundOptions,
+	pickKernelForwardOptions,
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
 } from '../../../setup.js'
@@ -387,6 +390,49 @@ describe('Speculator', () => {
 			collectGeneration(speculator.generate(PROMPT, { limit: 0 })),
 		).rejects.toMatchObject({ code: 'ARGUMENT' })
 	})
+
+	it('accepts a prefix list and reads none of it, so its verifier runs the commands and it yields the tokens of a generation without the list', async () => {
+		const runs = await Promise.all(
+			[{ limit: 8 }, { limit: 8, prefix: [2, 4] }].map(async (generation) => {
+				const drafter = new Backbone(await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT))
+				const options = await createRoundOptions(HYBRID, TINY_HYBRID_LIMIT)
+				const recording = createRecordingForward(
+					new KernelForward(pickKernelForwardOptions(options)),
+				)
+				const verifier = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+				onTestFinished(() => drafter.destroy())
+				onTestFinished(() => verifier.destroy())
+				const speculator = createSpeculator({ drafter, verifier, count: 4 })
+				onTestFinished(() => speculator.destroy())
+				const [tokens] = await collectGeneration(speculator.generate(PROMPT, generation))
+				return { tokens, commands: recording.commands.calls }
+			}),
+		)
+		const [plain, listed] = runs
+		expect(listed?.tokens).toHaveLength(8)
+		expect(listed).toStrictEqual(plain)
+	})
+
+	it.each([[-1], [1.5], [Number.NaN], [[4, -1]], [[1.5]], [[Number.NaN]]])(
+		'refuses a generation prefix of %j with ARGUMENT and the value as its context',
+		async (value) => {
+			const drafter = new Backbone(await createBackboneOptions(BASE, 16))
+			const verifier = new Backbone(await createBackboneOptions(BASE, 16))
+			onTestFinished(() => drafter.destroy())
+			onTestFinished(() => verifier.destroy())
+			const speculator = createSpeculator({ drafter, verifier })
+			onTestFinished(() => speculator.destroy())
+			const refusal = await speculator
+				.generate(PROMPT, { limit: 2, prefix: value })
+				.next()
+				.catch((caught: unknown) => caught)
+			expect(refusal).toMatchObject({
+				code: 'ARGUMENT',
+				message: expect.stringContaining('prefix'),
+				context: { prefix: value },
+			})
+		},
+	)
 
 	it('stops at the limit, and at the context, as its target does', async () => {
 		const prompt = Array.from({ length: 12 }, (_, index) => (index * 7 + 3) % 200)

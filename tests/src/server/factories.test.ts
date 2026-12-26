@@ -14,13 +14,14 @@ import {
 	createRangeHandler,
 	createThreadForward,
 	NodeThreadHost,
+	RANGE_PIECE,
 } from '@src/server'
 import { requireValue } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
-import { matchesBits } from '../../setup.js'
+import { createRecordingSource, matchesBits } from '../../setup.js'
 import {
 	buildForwardBases,
 	FORWARD_EMPTY_ENTRY,
@@ -91,6 +92,34 @@ describe('createRangeHandler', () => {
 		expect(response.status).toBe(206)
 		expect(response.headers.get('x-probe')).toBe('first')
 		expect(Array.from(new Uint8Array(await response.arrayBuffer()))).toStrictEqual([8, 7])
+	})
+
+	it('serves a whole file in megabyte source reads, in order, for options that name no piece', async () => {
+		const file = Uint8Array.from({ length: 2 * RANGE_PIECE + 1 }, (_, index) => index % 251)
+		const recording = createRecordingSource(file)
+		const handler = createRangeHandler({ source: recording.source })
+		const response = await handler(new Request('http://127.0.0.1/model.bin'))
+		expect(response.status).toBe(200)
+		expect(Buffer.from(await response.arrayBuffer()).equals(file)).toBe(true)
+		expect(recording.recorder.calls).toStrictEqual([
+			[0, 1_048_576],
+			[1_048_576, 1_048_576],
+			[2_097_152, 1],
+		])
+	})
+
+	it('still reads the piece its options name, PIECE_LIMIT among them', async () => {
+		const recording = createRecordingSource(Uint8Array.from({ length: 100 }, (_, index) => index))
+		const whole = createRangeHandler({ source: recording.source, piece: PIECE_LIMIT })
+		await (await whole(new Request('http://127.0.0.1/model.bin'))).arrayBuffer()
+		const cut = createRangeHandler({ source: recording.source, piece: 40 })
+		await (await cut(new Request('http://127.0.0.1/model.bin'))).arrayBuffer()
+		expect(recording.recorder.calls).toStrictEqual([
+			[0, 100],
+			[0, 40],
+			[40, 40],
+			[80, 20],
+		])
 	})
 
 	it('refuses a piece that is not an integer from 1 to PIECE_LIMIT with ARGUMENT', () => {

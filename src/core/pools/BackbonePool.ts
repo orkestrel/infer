@@ -257,7 +257,8 @@ export class BackbonePool implements BackboneInterface {
 	 *
 	 * @param prompt - The prompt's token ids and image embeddings, as a backbone's `generate` takes
 	 * them
-	 * @param options - The sampler, the cap on new tokens, the drafter, and the conversation's slot key
+	 * @param options - The sampler, the cap on new tokens, the drafter, the conversation's slot key,
+	 * and the counts of prompt rows the leased backbone keeps as prefix snapshots
 	 * @param signal - Cancels the lease's wait and the generation; the pending `next()` then rejects
 	 * with the `ABORT` code
 	 * @returns A generator of each drawn token id, returning why the generation ended

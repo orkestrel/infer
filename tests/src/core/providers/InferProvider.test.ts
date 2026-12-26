@@ -1,4 +1,4 @@
-import type { AgentChunk, Message, ProviderDelta } from '@orkestrel/agent'
+import type { AgentChunk, Message, ProviderDelta, ProviderRequest } from '@orkestrel/agent'
 import { createAgent, isProviderAbortError } from '@orkestrel/agent'
 import { decodeBase64, encodeBase64 } from '@orkestrel/codec'
 import { admitValue, createContract, parseJSON, schemaToShape } from '@orkestrel/contract'
@@ -12,6 +12,7 @@ import {
 	Tokenizer,
 	TOKEN_TYPES,
 	buildByteTable,
+	computeImageGrid,
 	createBackbone,
 	createBatchScheduler,
 	createDrafter,
@@ -24,10 +25,12 @@ import {
 	prepareImage,
 	GGUF_KEYS,
 	isInferError,
+	InferError,
 	INFER_MODEL_PREFIX,
 	INFER_PROVIDER_NAME,
 	InferProvider,
 	MemorySource,
+	Qwen35Format,
 	SchemaMask,
 	SerialExecutor,
 	SpanMask,
@@ -38,17 +41,27 @@ import type {
 	AdapterInterface,
 	EvictCommand,
 	InferErrorCode,
+	InferProviderOptions,
+	InferProviderStreamOptions,
 	MaskInterface,
 	TokenizerInterface,
 } from '@src/core'
-import { createJPEGDecoder, createPNGDecoder, ImageError, isImageError } from '@orkestrel/image'
+import {
+	createJPEGDecoder,
+	createPNGDecoder,
+	createPNGEncoder,
+	ImageError,
+	isImageError,
+} from '@orkestrel/image'
 import { WGSL_USAGE } from '@orkestrel/wgsl'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
+	buildImageChatBase,
 	buildFixtureTokens,
 	buildFixtureTypes,
 	buildProviderChatBase,
+	buildSyntheticRaster,
 	buildTinyBase,
 	buildTinyChatBase,
 	buildTinyDrafterFile,
@@ -59,9 +72,11 @@ import {
 	createImageChat,
 	createJPEGChat,
 	createBackboneOptions,
+	createBatchSchedulerFixture,
 	createDelayedBackbone,
 	createMockGraphicsDevice,
 	createRecordingBackbone,
+	createReplayBackbone,
 	createRecordingExecutor,
 	createRecordingForward,
 	createScriptedBackbone,
@@ -76,6 +91,7 @@ import {
 	HYBRID_CHAT_REPLY,
 	HYBRID_CHAT_SAMPLINGS,
 	HYBRID_OPTION_TEMPLATE,
+	IMAGE_CHAT_LIMIT,
 	IMAGE_CHAT_PROJECTOR,
 	IMAGE_CHAT_REPLY,
 	JPEG_CHAT_REPLY,
@@ -2499,8 +2515,55 @@ describe('InferProvider adapter registry changes', () => {
 
 describe('InferProvider prefix', () => {
 	const settings = { sampler: { temperature: 0 }, limit: 3 }
+	const system: Message = Object.freeze({ id: 'system', role: 'system', content: 'Be brief.' })
+	const ask: Message = Object.freeze({ id: 'ask', role: 'user', content: 'hi' })
+	const sure: Message = Object.freeze({ id: 'sure', role: 'assistant', content: 'Sure' })
+	const picture = IMAGE_CHAT_FILES.color.slice(IMAGE_CHAT_FILES.color.indexOf(',') + 1)
+	// The text that ends a turn of the Qwen3.5 format and of the fixture templates.
+	const marker = '<|im_end|>\n'
+	const tools: ProviderRequest['tools'] = Object.freeze([
+		Object.freeze({ name: 'lookup', description: 'Looks up an order' }),
+	])
+	// The conversations of a loop's three steps: each step sends the step before it, the call the
+	// model made, and the tool's result.
+	const loop: ReadonlyArray<readonly Message[]> = Object.freeze(
+		[0, 1, 2].map((step) =>
+			Object.freeze([
+				system,
+				ask,
+				...Array.from({ length: step }, (_entry, turn): readonly Message[] => [
+					Object.freeze({
+						id: `call-${turn}`,
+						role: 'assistant',
+						content: '',
+						calls: [{ id: `c${turn}`, name: 'lookup', arguments: { order: turn } }],
+					}),
+					Object.freeze({
+						id: `result-${turn}`,
+						role: 'tool',
+						content: `Shipped ${turn}.`,
+						call: `c${turn}`,
+					}),
+				]).flat(),
+			]),
+		),
+	)
+	// The conversations of three steps short enough to run on a real backbone: each step sends the
+	// step before it, a reply, and one more user turn.
+	const talk: ReadonlyArray<readonly Message[]> = Object.freeze(
+		[0, 1, 2].map((step) =>
+			Object.freeze([
+				system,
+				ask,
+				...Array.from({ length: step }, (_entry, turn): readonly Message[] => [
+					Object.freeze({ id: `reply-${turn}`, role: 'assistant', content: 'ok' }),
+					Object.freeze({ id: `next-${turn}`, role: 'user', content: 'go' }),
+				]).flat(),
+			]),
+		),
+	)
 
-	it("passes the earlier turns' tokens as the generation's prefix, so the backbone keeps their rows and the reply matches a provider over a backbone without snapshots", async () => {
+	it("passes the whole conversation's closed render as the generation's prefix on the template path, so the backbone keeps its rows and the reply matches a provider over a backbone without snapshots", async () => {
 		const options = await createBackboneOptions(CHAT, 96)
 		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 		const inner = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
@@ -2521,48 +2584,516 @@ describe('InferProvider prefix', () => {
 		const saves = recording.commands.calls.filter(([operation]) => operation === 'save')
 		const rows = requireValue(saves[0]?.[1], 'the kept rows')
 		expect(saves).toHaveLength(1)
-		// The kept rows end where the last user turn opens, which the template renders after them.
+		// The kept rows end where the last user turn closes; the template's generation prompt follows.
 		expect(options.tokenizer.decode(prompt.slice(0, rows))).toBe(
-			'<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nhello<|im_end|>\n',
+			'<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nhello<|im_end|>\n<|im_start|>user\nWhere is my refund?<|im_end|>\n',
 		)
-		expect(options.tokenizer.decode(prompt.slice(rows))).toBe(
-			'<|im_start|>user\nWhere is my refund?<|im_end|>\n<|im_start|>assistant\n',
-		)
+		expect(options.tokenizer.decode(prompt.slice(rows))).toBe('<|im_start|>assistant\n')
 		expect(reply).toStrictEqual(
 			await new InferProvider({ backbone: fresh, ...settings }).generate(turn, SIGNAL),
 		)
 	})
 
-	it('passes no prefix for a lone message, or where the earlier turns render no exact token prefix of the prompt', async () => {
+	it('passes the system message and the whole conversation as two boundaries on the template path, each rendered without the generation prompt', async () => {
 		const options = await createBackboneOptions(CHAT, 96)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const inner = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => inner.destroy())
+		const recorded = createRecordingBackbone(inner)
+		const fresh = new Backbone(await createBackboneOptions(CHAT, 96))
+		onTestFinished(() => fresh.destroy())
+		const reply = await new InferProvider({ backbone: recorded.backbone, ...settings }).generate(
+			[system, ask],
+			SIGNAL,
+		)
+		const [prompt] = requireValue(recorded.generations.calls[0], 'the generation')
+		const kept = recording.commands.calls
+			.filter(([operation]) => operation === 'save')
+			.map(([, rows]) => options.tokenizer.decode(prompt.slice(0, rows)))
+		expect(kept).toStrictEqual([
+			'<|im_start|>system\nBe brief.<|im_end|>\n',
+			'<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n',
+		])
+		expect(reply).toStrictEqual(
+			await new InferProvider({ backbone: fresh, ...settings }).generate([system, ask], SIGNAL),
+		)
+	})
+
+	it("names the closed renders of the system message and of the conversation in each step of a loop with tools, so a step's prompt starts with the boundary the step before it named", async () => {
+		const format = createQwen35Format()
+		const inner = new Backbone(await createBackboneOptions(HYBRID_CHAT, QWEN35_ROUND_LIMIT))
+		onTestFinished(() => inner.destroy())
+		// A backbone that answers every prompt with a scripted reply and runs no forward, since the
+		// tools' system turn fills over 1,000 rows of the byte-level vocabulary.
+		const replay = createReplayBackbone(inner, 'ok')
+		const provider = new InferProvider({
+			backbone: replay.backbone,
+			format,
+			think: false,
+			...settings,
+		})
+		for (const messages of loop) await provider.generate(messages, SIGNAL, tools)
+		const prompts = replay.generations.calls.map(([prompt]) =>
+			inner.tokenizer.decode(prompt.filter((entry) => typeof entry === 'number')),
+		)
+		const texts = replay.generations.calls.map(([prompt, generation]) =>
+			[generation?.prefix ?? []]
+				.flat()
+				.map((rows) =>
+					inner.tokenizer.decode(
+						prompt.slice(0, rows).filter((entry) => typeof entry === 'number'),
+					),
+				),
+		)
+		// Each prompt is the open render, which the format's own cases pin. The head is that text up to
+		// its first end marker and the line break after it, and the conversation up to its last.
+		expect(prompts).toStrictEqual(
+			loop.map((messages) => format.render(messages, { tools, think: false })),
+		)
+		expect(texts).toStrictEqual(
+			prompts.map((text) => [
+				text.slice(0, text.indexOf(marker) + marker.length),
+				text.slice(0, text.lastIndexOf(marker) + marker.length),
+			]),
+		)
+		expect(texts[0]?.[0]).toContain('<tools>')
+		expect(texts[0]?.[0]?.endsWith(`Be brief.${marker}`)).toBe(true)
+		expect(texts[0]?.[1]?.endsWith(`<|im_start|>user\nhi${marker}`)).toBe(true)
+		expect(texts[2]?.[1]?.endsWith(`Shipped 1.\n</tool_response>${marker}`)).toBe(true)
+		expect(texts[2]?.[1]?.startsWith(texts[1]?.[1] ?? 'none')).toBe(true)
+		expect(texts[1]?.[1]?.startsWith(texts[0]?.[1] ?? 'none')).toBe(true)
+	})
+
+	it('names one count where the head is the whole conversation a last assistant message continues, and two where a turn follows the head', async () => {
+		const inner = new Backbone(await createBackboneOptions(HYBRID_CHAT, 128))
+		onTestFinished(() => inner.destroy())
+		const replay = createReplayBackbone(inner, 'ok')
+		const provider = new InferProvider({
+			backbone: replay.backbone,
+			format: createQwen35Format(),
+			...settings,
+		})
+		await provider.generate([system, sure], SIGNAL)
+		await provider.generate([system, ask, sure], SIGNAL)
+		// The system turn fills 19 rows and the user turn after it 10 more.
+		expect(replay.generations.calls.map(([, generation]) => generation?.prefix)).toStrictEqual([
+			[19],
+			[19, 29],
+		])
+	})
+
+	it.each([
+		{ name: 'a lone user message', messages: [ask], kept: ['<|im_start|>user\nhi<|im_end|>\n'] },
+		{
+			name: 'a lone system message',
+			messages: [system],
+			kept: ['<|im_start|>system\nBe brief.<|im_end|>\n'],
+		},
+		{
+			name: 'a last assistant message the prompt continues after a user turn',
+			messages: [system, ask, sure],
+			kept: [
+				'<|im_start|>system\nBe brief.<|im_end|>\n',
+				'<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n',
+			],
+		},
+		{
+			name: 'a last assistant message the prompt continues after the system message alone',
+			messages: [system, sure],
+			kept: ['<|im_start|>system\nBe brief.<|im_end|>\n'],
+		},
+	])(
+		'keeps the closed renders the prompt of $name starts with, one boundary where the head is the conversation',
+		async ({ messages, kept }) => {
+			const format = createQwen35Format()
+			const options = await createBackboneOptions(HYBRID_CHAT, 128)
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+			const inner = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+			onTestFinished(() => inner.destroy())
+			const recorded = createRecordingBackbone(inner)
+			const fresh = new Backbone(await createBackboneOptions(HYBRID_CHAT, 128))
+			onTestFinished(() => fresh.destroy())
+			const reply = await new InferProvider({
+				backbone: recorded.backbone,
+				format,
+				...settings,
+			}).generate(messages, SIGNAL)
+			const [prompt] = requireValue(recorded.generations.calls[0], 'the generation')
+			expect(
+				recording.commands.calls
+					.filter(([operation]) => operation === 'save')
+					.map(([, rows]) => options.tokenizer.decode(prompt.slice(0, rows))),
+			).toStrictEqual(kept)
+			expect(reply).toStrictEqual(
+				await new InferProvider({ backbone: fresh, format, ...settings }).generate(
+					messages,
+					SIGNAL,
+				),
+			)
+		},
+	)
+
+	it("loads the last step's conversation and forwards the rows after it alone in each step of a loop, in the fast mode, and writes in its third step the reply of a provider over a backbone without snapshots", async () => {
+		const format = createQwen35Format()
+		const options = await createBackboneOptions(HYBRID_CHAT, 192)
+		const context = { ...options.context, strict: false }
+		const recording = createRecordingForward(
+			new KernelForward({ ...pickKernelForwardOptions(options), context }),
+		)
+		const backbone = new Backbone({ ...options, context, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => backbone.destroy())
+		const plainOptions = await createBackboneOptions(HYBRID_CHAT, 192)
+		const plainContext = { ...plainOptions.context, strict: false }
+		const plainRecording = createRecordingForward(
+			new KernelForward({ ...pickKernelForwardOptions(plainOptions), context: plainContext }),
+		)
+		const plain = new Backbone({
+			...plainOptions,
+			context: plainContext,
+			forward: plainRecording.forward,
+		})
+		onTestFinished(() => plain.destroy())
+		const provider = new InferProvider({ backbone, format, think: false, ...settings })
+		const reference = new InferProvider({ backbone: plain, format, think: false, ...settings })
+		// The rows of the system turn, and of each step's open render up to its last end marker.
+		const head = options.tokenizer.encode('<|im_start|>system\nBe brief.<|im_end|>\n').length
+		const closed = talk
+			.map((messages) => format.render(messages, { think: false }))
+			.map(
+				(text) =>
+					options.tokenizer.encode(text.slice(0, text.lastIndexOf(marker) + marker.length)).length,
+			)
+		const marks: number[] = []
+		const replies: unknown[] = []
+		for (const messages of talk) {
+			marks.push(recording.commands.calls.length)
+			replies.push(await provider.generate(messages, SIGNAL))
+		}
+		// The reference runs the last step alone, from row 0: the step the provider ran after two loads.
+		const expected = await reference.generate(requireValue(talk[2]), SIGNAL)
+		expect(backbone.strict).toBe(false)
+		expect(recording.commands.calls.slice(0, 5)).toStrictEqual([
+			['predict', 0],
+			['save', head],
+			['predict', head],
+			['save', closed[0]],
+			['predict', closed[0]],
+		])
+		expect(recording.commands.calls.slice(marks[1], (marks[1] ?? 0) + 4)).toStrictEqual([
+			['load', closed[0]],
+			['predict', closed[0]],
+			['save', closed[1]],
+			['predict', closed[1]],
+		])
+		expect(recording.commands.calls.slice(marks[2], (marks[2] ?? 0) + 4)).toStrictEqual([
+			['load', closed[1]],
+			['predict', closed[1]],
+			['save', closed[2]],
+			['predict', closed[2]],
+		])
+		expect(
+			recording.commands.calls.slice(marks[1]).filter(([, past]) => (past ?? 0) < (closed[0] ?? 0)),
+		).toStrictEqual([])
+		expect(replies[2]).toStrictEqual(expected)
+		// Without `prefixes` the backbone keeps and loads nothing, whatever the provider names.
+		expect(
+			plainRecording.commands.calls.filter(([operation]) => operation !== 'predict'),
+		).toStrictEqual([])
+	})
+
+	it(
+		"keeps the system turn that holds the tools and the conversation on a real backbone, so the loop's second step loads the conversation and forwards the two turns after it alone",
+		async () => {
+			const format = createQwen35Format()
+			const options = await createBackboneOptions(HYBRID_CHAT, QWEN35_ROUND_LIMIT)
+			const context = { ...options.context, strict: false }
+			const recording = createRecordingForward(
+				new KernelForward({ ...pickKernelForwardOptions(options), context }),
+			)
+			const inner = new Backbone({ ...options, context, forward: recording.forward, prefixes: 2 })
+			onTestFinished(() => inner.destroy())
+			const recorded = createRecordingBackbone(inner)
+			const provider = new InferProvider({
+				backbone: recorded.backbone,
+				format,
+				think: false,
+				sampler: { temperature: 0 },
+				limit: 1,
+			})
+			const [one, two] = loop
+			await provider.generate(requireValue(one), SIGNAL, tools)
+			const first = recording.commands.calls.length
+			await provider.generate(requireValue(two), SIGNAL, tools)
+			const prompts = recorded.generations.calls.map(([prompt]) => options.tokenizer.decode(prompt))
+			// Each boundary is the prompt's own text up to an end marker and the line break after it: the
+			// first for the head, the last for the conversation.
+			const head = requireValue(prompts[0]).indexOf(marker) + marker.length
+			const closed = prompts.map((text) => text.lastIndexOf(marker) + marker.length)
+			const [second] = requireValue(recorded.generations.calls[1], 'the second generation')
+			const kept = recording.commands.calls
+				.filter(([operation]) => operation === 'save')
+				.map(([, rows]) => options.tokenizer.decode(second.slice(0, rows)))
+			expect(prompts).toStrictEqual(
+				[one, two].map((messages) =>
+					format.render(requireValue(messages), { tools, think: false }),
+				),
+			)
+			expect(kept).toStrictEqual([
+				requireValue(prompts[0]).slice(0, head),
+				requireValue(prompts[0]).slice(0, closed[0]),
+				requireValue(prompts[1]).slice(0, closed[1]),
+			])
+			expect(kept[0]).toContain('<tools>')
+			expect(kept[0]?.endsWith(`Be brief.${marker}`)).toBe(true)
+			expect(kept[1]?.endsWith(`<|im_start|>user\nhi${marker}`)).toBe(true)
+			expect(kept[2]?.endsWith(`Shipped 0.\n</tool_response>${marker}`)).toBe(true)
+			const rows = recording.commands.calls
+				.filter(([operation]) => operation === 'save')
+				.map(([, past]) => past)
+			expect(recording.commands.calls.slice(0, first)).toStrictEqual([
+				['predict', 0],
+				['save', rows[0]],
+				['predict', rows[0]],
+				['save', rows[1]],
+				['predict', rows[1]],
+			])
+			expect(recording.commands.calls.slice(first)).toStrictEqual([
+				['load', rows[1]],
+				['predict', rows[1]],
+				['save', rows[2]],
+				['predict', rows[2]],
+			])
+		},
+		// The first step forwards the tools' system turn, over 1,000 rows of the byte-level vocabulary.
+		60_000,
+	)
+
+	it('keeps no boundary over a format whose render and frame ignore closed, and writes the reply of the format itself', async () => {
+		const inner = new Qwen35Format()
+		const options = await createBackboneOptions(HYBRID_CHAT, 128)
 		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
 		const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
 		onTestFinished(() => backbone.destroy())
-		await new InferProvider({ backbone, ...settings }).generate(
-			[{ id: 'only', role: 'user', content: 'hi' }],
-			SIGNAL,
-		)
-		const hybrid = await createBackboneOptions(HYBRID_CHAT, 128)
-		const framed = createRecordingForward(new KernelForward(pickKernelForwardOptions(hybrid)))
-		const formatted = new Backbone({ ...hybrid, forward: framed.forward, prefixes: 2 })
-		onTestFinished(() => formatted.destroy())
-		// The format opens the assistant's reply after the system turn alone, where the prompt opens
-		// the user's turn.
-		await new InferProvider({
-			backbone: formatted,
-			format: createQwen35Format(),
+		const fresh = new Backbone(await createBackboneOptions(HYBRID_CHAT, 128))
+		onTestFinished(() => fresh.destroy())
+		const reply = await new InferProvider({
+			backbone,
+			format: {
+				render: (messages, chat) => inner.render(messages, { ...chat, closed: false }),
+				frame: (messages, chat) => inner.frame(messages, { ...chat, closed: false }),
+				parse: (messages, chat) => inner.parse(messages, chat),
+			},
 			...settings,
-		}).generate(
-			[
-				{ id: 'system', role: 'system', content: 'Be brief.' },
-				{ id: 'ask', role: 'user', content: 'hi' },
-			],
+		}).generate([system, ask], SIGNAL)
+		// Each render opens the assistant's reply, which the prompt writes only after its last turn.
+		expect(recording.commands.calls.filter(([operation]) => operation === 'save')).toStrictEqual([])
+		expect(reply).toStrictEqual(
+			await new InferProvider({ backbone: fresh, format: inner, ...settings }).generate(
+				[system, ask],
+				SIGNAL,
+			),
+		)
+	})
+
+	it('drops a boundary whose closed render throws and still runs the turn, keeping the boundary that renders', async () => {
+		// A template that refuses a conversation of one message, so the system message alone renders
+		// no head.
+		const template = `{%- if messages|length < 2 %}{{ raise_exception('This template renders no lone message.') }}{%- endif %}${HYBRID_OPTION_TEMPLATE}`
+		const options = await createBackboneOptions(HYBRID_CHAT, 128)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const inner = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => inner.destroy())
+		const recorded = createRecordingBackbone(inner)
+		const fresh = new Backbone(await createBackboneOptions(HYBRID_CHAT, 128))
+		onTestFinished(() => fresh.destroy())
+		const reply = await new InferProvider({
+			backbone: recorded.backbone,
+			template,
+			...settings,
+		}).generate([system, ask], SIGNAL)
+		const [prompt] = requireValue(recorded.generations.calls[0], 'the generation')
+		expect(
+			recording.commands.calls
+				.filter(([operation]) => operation === 'save')
+				.map(([, rows]) => options.tokenizer.decode(prompt.slice(0, rows))),
+		).toStrictEqual(['<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n'])
+		await expect(
+			new InferProvider({ backbone: fresh, template, ...settings }).generate([system], SIGNAL),
+		).rejects.toThrow('This template renders no lone message.')
+		expect(reply).toStrictEqual(
+			await new InferProvider({ backbone: fresh, template, ...settings }).generate(
+				[system, ask],
+				SIGNAL,
+			),
+		)
+	})
+
+	it('keeps no boundary a truncated prompt no longer starts with, and writes the reply of a backbone without snapshots', async () => {
+		const format = createQwen35Format()
+		const options = await createBackboneOptions(HYBRID_CHAT, 48)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+		onTestFinished(() => backbone.destroy())
+		const fresh = new Backbone(await createBackboneOptions(HYBRID_CHAT, 48))
+		onTestFinished(() => fresh.destroy())
+		const cut = { format, truncate: true, think: false, sampler: { temperature: 0 }, limit: 1 }
+		const reply = await new InferProvider({ backbone, ...cut }).generate([system, ask], SIGNAL)
+		// The prompt's 59 rows are cut to the last 47, which start inside the system turn.
+		expect(reply.usage?.prompt).toBe(47)
+		expect(recording.commands.calls).toStrictEqual([['predict', 0]])
+		expect(reply).toStrictEqual(
+			await new InferProvider({ backbone: fresh, ...cut }).generate([system, ask], SIGNAL),
+		)
+	})
+
+	it.each([
+		{
+			name: 'the user message',
+			messages: [system, { ...ask, images: [picture] }],
+			kept: ['<|im_start|>system\nBe brief.<|im_end|>\n'],
+		},
+		{
+			name: 'the system message',
+			messages: [{ ...system, images: [picture] }, ask],
+			kept: [],
+		},
+	])(
+		'keeps the boundaries before an image in $name alone, and writes the reply of a backbone without snapshots',
+		async ({ messages, kept }) => {
+			const format = createQwen35Format()
+			const { backbone: fresh, encoder } = await createImageChat()
+			const options = await createBackboneOptions(buildImageChatBase(), IMAGE_CHAT_LIMIT)
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+			const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+			onTestFinished(async () => {
+				await Promise.all([backbone.destroy(), fresh.destroy(), encoder.destroy()])
+			})
+			const reply = await new InferProvider({
+				backbone,
+				encoder,
+				format,
+				...settings,
+			}).generate(messages, SIGNAL)
+			expect(recording.commands.calls.filter(([operation]) => operation === 'save')).toStrictEqual(
+				kept.map((text) => ['save', options.tokenizer.encode(text).length]),
+			)
+			expect(reply).toStrictEqual(
+				await new InferProvider({ backbone: fresh, encoder, format, ...settings }).generate(
+					messages,
+					SIGNAL,
+				),
+			)
+		},
+	)
+
+	it('keeps no snapshot under a drafter and writes the undrafted reply', async () => {
+		const options = await createBackboneOptions(buildTinyHybridBase(), HYBRID_CHAT_LIMIT)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+		const drafter = await createDrafter(new MemorySource(buildTinyDrafterFile()), {
+			backbone,
+			executor: new SerialExecutor(),
+			count: 2,
+		})
+		const fresh = new Backbone(
+			await createBackboneOptions(buildTinyHybridBase(), HYBRID_CHAT_LIMIT),
+		)
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), drafter.destroy(), fresh.destroy()])
+		})
+		// A lone user turn, whose closed render the provider names as its one boundary.
+		const turn = [ask]
+		const drafted = await new InferProvider({
+			backbone,
+			template: HYBRID_OPTION_TEMPLATE,
+			sampler: { temperature: 0 },
+			drafter,
+			limit: 4,
+		}).generate(turn, SIGNAL)
+		expect(
+			recording.commands.calls.filter(
+				([operation]) => operation === 'save' || operation === 'load',
+			),
+		).toStrictEqual([])
+		expect(drafted).toStrictEqual(
+			await new InferProvider({
+				backbone: fresh,
+				template: HYBRID_OPTION_TEMPLATE,
+				sampler: { temperature: 0 },
+				limit: 4,
+			}).generate(turn, SIGNAL),
+		)
+	})
+
+	it.each([
+		{ name: 'a base of attention blocks alone', base: CHAT },
+		{ name: 'a base with delta blocks', base: HYBRID_CHAT },
+	])(
+		'keeps both boundaries and shifts the context past them on $name, with the reply of a backbone without snapshots',
+		async ({ base }) => {
+			const format = createQwen35Format()
+			const options = await createBackboneOptions(base, 64)
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+			const backbone = new Backbone({ ...options, forward: recording.forward, prefixes: 2 })
+			onTestFinished(() => backbone.destroy())
+			const fresh = new Backbone(await createBackboneOptions(base, 64))
+			onTestFinished(() => fresh.destroy())
+			const shifting = {
+				format,
+				think: false,
+				sampler: { temperature: 0 },
+				shift: { keep: 2, discard: 8 },
+				limit: 8,
+			}
+			const reply = await new InferProvider({ backbone, ...shifting }).generate(
+				[system, ask],
+				SIGNAL,
+			)
+			expect(recording.commands.calls.filter(([operation]) => operation === 'save')).toStrictEqual([
+				['save', options.tokenizer.encode(`<|im_start|>system\nBe brief.${marker}`).length],
+				[
+					'save',
+					options.tokenizer.encode(
+						`<|im_start|>system\nBe brief.${marker}<|im_start|>user\nhi${marker}`,
+					).length,
+				],
+			])
+			// The prompt's 59 rows leave 5 in the 64-row context, so 8 drawn tokens shift it.
+			expect(reply.usage).toStrictEqual({ prompt: 59, completion: 8, total: 67 })
+			expect(reply).toStrictEqual(
+				await new InferProvider({ backbone: fresh, ...shifting }).generate([system, ask], SIGNAL),
+			)
+		},
+	)
+
+	it('hands both counts to a batch scheduler, which ends a prefill chunk on each block-aligned boundary and writes back none after the last', async () => {
+		const format = createQwen35Format()
+		const fx = await createBatchSchedulerFixture(HYBRID_CHAT, {
+			limit: 128,
+			slots: 1,
+			block: 4,
+			chunk: 64,
+			cache: 'F32',
+			prefixes: 4,
+		})
+		onTestFinished(() => fx.destroy())
+		const batched = { format, think: false, sampler: { temperature: 0 }, limit: 1 }
+		const reply = await new InferProvider({ backbone: fx.scheduler, ...batched }).generate(
+			[system, ask],
 			SIGNAL,
 		)
-		expect(recording.commands.calls.filter(([operation]) => operation === 'save')).toStrictEqual([])
-		expect(framed.commands.calls.filter(([operation]) => operation === 'save')).toStrictEqual([])
-		expect(recording.commands.calls.length).toBeGreaterThan(0)
-		expect(framed.commands.calls.length).toBeGreaterThan(0)
+		// The head's 19 rows round down to 16 and the conversation's 29 to 28, of the prompt's 59.
+		expect(fx.calls.calls.map(([call]) => [call.pasts, call.rows, call.writebacks])).toStrictEqual([
+			[[0], 16, [true]],
+			[[16], 12, [true]],
+			[[28], 31, [false]],
+		])
+		expect(reply).toStrictEqual(
+			await new InferProvider({ backbone: fx.reference, ...batched }).generate(
+				[system, ask],
+				SIGNAL,
+			),
+		)
 	})
 
 	it('caches the closing tag ids and the schema mask across repeated turns, keeps the limit when a call passes think true, and invalidates on tokenizer swap', async () => {
@@ -3482,4 +4013,493 @@ describe('InferProvider reasoning bounds', () => {
 		})
 		expect(result.content.trim()).toBe('false')
 	})
+})
+
+const MEASURE_FORMAT = createQwen35Format()
+const MEASURE_SYSTEM: readonly Message[] = Object.freeze([
+	Object.freeze({ id: 's1', role: 'system', content: 'Be brief.' }),
+	Object.freeze({ id: 'm1', role: 'user', content: 'hi' }),
+])
+const MEASURE_TOOLS: ProviderRequest['tools'] = Object.freeze([
+	Object.freeze({
+		name: 'refund',
+		description: 'Refunds an order',
+		parameters: { type: 'object', properties: { order: { type: 'integer' } }, required: ['order'] },
+	}),
+])
+// Each `rows` is the `usage.prompt` a turn reported for the request before `measure` existed, read
+// on 2026-12-25, and each case reads it from the turn again. A `truncate` row fills its window
+// less one row.
+const MEASURE_CASES: ReadonlyArray<{
+	readonly name: string
+	readonly base: Uint8Array<ArrayBuffer>
+	readonly window: number
+	readonly provider: Partial<InferProviderOptions>
+	readonly messages: readonly Message[]
+	readonly tools?: ProviderRequest['tools']
+	readonly options?: InferProviderStreamOptions
+	readonly rows: number
+}> = Object.freeze([
+	Object.freeze({
+		name: 'a lone user message under the base template',
+		base: CHAT,
+		window: 64,
+		provider: {},
+		messages: PROVIDER_MESSAGES,
+		rows: 21,
+	}),
+	Object.freeze({
+		name: 'a system and a user message under the base template',
+		base: CHAT,
+		window: 64,
+		provider: {},
+		messages: MEASURE_SYSTEM,
+		rows: 40,
+	}),
+	Object.freeze({
+		name: 'a prompt its truncate cuts under the base template',
+		base: CHAT,
+		window: 16,
+		provider: { truncate: true },
+		messages: PROVIDER_MESSAGES,
+		rows: 15,
+	}),
+	Object.freeze({
+		name: 'a template option',
+		base: HYBRID_CHAT,
+		window: 128,
+		provider: { template: HYBRID_OPTION_TEMPLATE },
+		messages: MEASURE_SYSTEM,
+		rows: 59,
+	}),
+	Object.freeze({
+		name: 'no options under the format, which reasons',
+		base: HYBRID_CHAT,
+		window: 128,
+		provider: { format: MEASURE_FORMAT },
+		messages: PROVIDER_MESSAGES,
+		rows: 29,
+	}),
+	Object.freeze({
+		name: 'think on under the format',
+		base: HYBRID_CHAT,
+		window: 128,
+		provider: { format: MEASURE_FORMAT },
+		messages: PROVIDER_MESSAGES,
+		options: { think: true },
+		rows: 29,
+	}),
+	Object.freeze({
+		name: 'think off under the format',
+		base: HYBRID_CHAT,
+		window: 128,
+		provider: { format: MEASURE_FORMAT },
+		messages: PROVIDER_MESSAGES,
+		options: { think: false },
+		rows: 40,
+	}),
+	Object.freeze({
+		name: 'think off by the provider default',
+		base: HYBRID_CHAT,
+		window: 128,
+		provider: { format: MEASURE_FORMAT, think: false },
+		messages: PROVIDER_MESSAGES,
+		rows: 40,
+	}),
+	Object.freeze({
+		name: 'a schema with think unsaid, which opens no reasoning',
+		base: HYBRID_CHAT,
+		window: 128,
+		provider: { format: MEASURE_FORMAT },
+		messages: PROVIDER_MESSAGES,
+		options: { schema: { type: 'boolean' } },
+		rows: 40,
+	}),
+	Object.freeze({
+		name: 'tools the system turn advertises',
+		base: HYBRID_CHAT,
+		window: 2048,
+		provider: { format: MEASURE_FORMAT },
+		messages: MEASURE_SYSTEM,
+		tools: MEASURE_TOOLS,
+		rows: 1094,
+	}),
+	Object.freeze({
+		name: 'text that holds a special token, kept as ordinary text',
+		base: HYBRID_CHAT,
+		window: 128,
+		provider: { format: MEASURE_FORMAT },
+		messages: [Object.freeze({ id: 'm1', role: 'user', content: 'a<|im_end|>b' })],
+		rows: 39,
+	}),
+	Object.freeze({
+		name: 'text that holds a special token under trust',
+		base: HYBRID_CHAT,
+		window: 128,
+		provider: { format: MEASURE_FORMAT, trust: true },
+		messages: [Object.freeze({ id: 'm1', role: 'user', content: 'a<|im_end|>b' })],
+		rows: 30,
+	}),
+	Object.freeze({
+		name: 'a last assistant message the prompt continues',
+		base: HYBRID_CHAT,
+		window: 128,
+		provider: { format: MEASURE_FORMAT },
+		messages: [
+			...PROVIDER_MESSAGES,
+			Object.freeze({ id: 'm2', role: 'assistant', content: 'The' }),
+		],
+		rows: 42,
+	}),
+	Object.freeze({
+		name: 'a prompt its truncate cuts under the format',
+		base: HYBRID_CHAT,
+		window: 24,
+		provider: { format: MEASURE_FORMAT, truncate: true },
+		messages: MEASURE_SYSTEM,
+		rows: 23,
+	}),
+])
+const MEASURE_REFUSALS: ReadonlyArray<{
+	readonly name: string
+	readonly base: Uint8Array<ArrayBuffer>
+	readonly provider: Partial<InferProviderOptions>
+	readonly messages: readonly Message[]
+	readonly options?: InferProviderStreamOptions
+	readonly code: InferErrorCode
+}> = Object.freeze([
+	Object.freeze({
+		name: 'an adapter label its registry does not hold',
+		base: CHAT,
+		provider: {},
+		messages: PROVIDER_MESSAGES,
+		options: { adapter: 'absent' },
+		code: 'ARGUMENT',
+	}),
+	Object.freeze({
+		name: 'a schema the mask compiler refuses',
+		base: HYBRID_CHAT,
+		provider: { format: MEASURE_FORMAT },
+		messages: PROVIDER_MESSAGES,
+		options: { schema: { type: 'string', enum: [] } },
+		code: 'ARGUMENT',
+	}),
+	Object.freeze({
+		name: 'reasoning beside a schema where the closing tag is no special id',
+		base: HYBRID_CHAT,
+		provider: { format: MEASURE_FORMAT },
+		messages: PROVIDER_MESSAGES,
+		options: { think: true, schema: { type: 'boolean' } },
+		code: 'ARGUMENT',
+	}),
+	Object.freeze({
+		name: 'a render its template refuses',
+		base: CHAT,
+		provider: { template: "{{ raise_exception('rendered') }}" },
+		messages: PROVIDER_MESSAGES,
+		code: 'ARGUMENT',
+	}),
+	Object.freeze({
+		name: 'a render its format refuses',
+		base: HYBRID_CHAT,
+		provider: { format: MEASURE_FORMAT },
+		messages: [
+			...PROVIDER_MESSAGES,
+			Object.freeze({
+				id: 'm2',
+				role: 'assistant',
+				content: '',
+				calls: [{ id: 'call-1', name: 'not a name', arguments: {} }],
+			}),
+			Object.freeze({ id: 'm3', role: 'tool', content: 'Shipped.', call: 'call-1' }),
+		],
+		code: 'ARGUMENT',
+	}),
+])
+const MEASURE_IMAGE_REFUSALS: ReadonlyArray<
+	readonly [name: string, image: string, code: InferErrorCode]
+> = Object.freeze([
+	['an image that is not canonical Base64', '%%%%', 'ARGUMENT'],
+	[
+		"an image whose grid is over the encoder's limit",
+		JPEG_CHAT_FILE.slice(JPEG_CHAT_FILE.indexOf(',') + 1),
+		'ARGUMENT',
+	],
+	[
+		'an image format it holds no decoder for',
+		encodeBase64(new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0, 0, 0])),
+		'FORMAT',
+	],
+	[
+		'an image whose header the reader refuses',
+		encodeBase64(new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x00, 0x01])),
+		'FORMAT',
+	],
+])
+
+describe('InferProvider measure', () => {
+	it.each(MEASURE_CASES)(
+		'measures the rows a turn then reports as usage.prompt and its backbone reads, with no forward, for $name',
+		async (entry) => {
+			const options = await createBackboneOptions(entry.base, entry.window)
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+			const inner = new Backbone({ ...options, forward: recording.forward })
+			onTestFinished(() => inner.destroy())
+			const recorded = createRecordingBackbone(inner)
+			const provider = new InferProvider({
+				backbone: recorded.backbone,
+				sampler: { temperature: 0 },
+				limit: 1,
+				...entry.provider,
+			})
+			const rows = provider.measure(entry.messages, entry.tools, entry.options)
+			expect(recording.commands.calls).toStrictEqual([])
+			const result = await provider.generate(entry.messages, SIGNAL, entry.tools, entry.options)
+			const [prompt] = requireValue(recorded.generations.calls[0], 'the generation')
+			expect(rows).toBe(entry.rows)
+			expect(result.usage?.prompt).toBe(rows)
+			expect(prompt).toHaveLength(rows)
+			expect(recording.commands.calls).toStrictEqual([['predict', 0]])
+		},
+		// The turn that advertises tools forwards 1094 rows, which takes about ten seconds.
+		60_000,
+	)
+
+	it('measures a call that names an adapter at once, binding none and running no forward', async () => {
+		const options = await createBackboneOptions(CHAT, 32)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward })
+		onTestFinished(() => backbone.destroy())
+		const adapter = new Adapter({
+			digest: 'a'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 7)],
+		})
+		const provider = new InferProvider({
+			backbone,
+			sampler: { temperature: 0 },
+			limit: 1,
+			adapters: { alpha: adapter },
+		})
+		const rows = provider.measure(PROVIDER_MESSAGES, undefined, { adapter: 'alpha' })
+		expect(rows).toBe(21)
+		expect(provider.adapter).toBeUndefined()
+		expect(recording.commands.calls).toStrictEqual([])
+		const result = await provider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, {
+			adapter: 'alpha',
+		})
+		expect([result.usage?.prompt, result.adapter]).toStrictEqual([rows, 'alpha'])
+	})
+
+	it('measures the same rows while a turn streams, and the turn yields what it yields without the call', async () => {
+		const backbone = await createBackbone(new MemorySource(CHAT), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: 64,
+		})
+		onTestFinished(() => backbone.destroy())
+		const provider = new InferProvider({ backbone, sampler: { temperature: 0 }, limit: 4 })
+		const [deltas, alone] = await collectProviderStream(provider.stream(PROVIDER_MESSAGES, SIGNAL))
+		const before = provider.measure(PROVIDER_MESSAGES)
+		const stream = provider.stream(PROVIDER_MESSAGES, SIGNAL)
+		const first = await stream.next()
+		const during = provider.measure(MEASURE_SYSTEM)
+		const [rest, result] = await collectProviderStream(stream)
+		expect([before, during]).toStrictEqual([21, 40])
+		expect(first.done).toBe(false)
+		expect([first.value, ...rest]).toStrictEqual(deltas)
+		expect(result).toStrictEqual(alone)
+		expect(provider.measure(PROVIDER_MESSAGES)).toBe(alone.usage?.prompt)
+	})
+
+	it('measures a prompt of more rows than the backbone holds, which a turn refuses for its length', async () => {
+		const backbone = await createBackbone(new MemorySource(CHAT), {
+			executor: new SerialExecutor(),
+			limit: 16,
+		})
+		onTestFinished(() => backbone.destroy())
+		const provider = new InferProvider({ backbone })
+		expect(provider.measure(PROVIDER_MESSAGES)).toBe(21)
+		await expect(provider.generate(PROVIDER_MESSAGES, SIGNAL)).rejects.toMatchObject({
+			code: 'ARGUMENT',
+			context: { rows: 21 },
+		})
+	})
+
+	it.each(INFER_PROVIDER_REFUSALS)(
+		'throws the ARGUMENT error a turn rejects with for %s, with no forward',
+		async (_name, request, context) => {
+			const options = await createBackboneOptions(CHAT, 32)
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+			const backbone = new Backbone({ ...options, forward: recording.forward })
+			onTestFinished(() => backbone.destroy())
+			const provider = new InferProvider({ backbone })
+			const thrown = captureError(() =>
+				provider.measure(request.messages, request.tools, request.options),
+			)
+			const rejected = await provider
+				.generate(request.messages, SIGNAL, request.tools, request.options)
+				.catch((error: unknown) => error)
+			expect(isInferError(thrown) && [thrown.code, thrown.context]).toStrictEqual([
+				'ARGUMENT',
+				context,
+			])
+			expect(isInferError(thrown) && thrown.message).toBe(
+				isInferError(rejected) && rejected.message,
+			)
+			expect(recording.commands.calls).toStrictEqual([])
+		},
+	)
+
+	it.each(MEASURE_REFUSALS)(
+		'throws the error a turn rejects with, its code, message, and context, for $name',
+		async (entry) => {
+			const options = await createBackboneOptions(entry.base, 128)
+			const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+			const backbone = new Backbone({ ...options, forward: recording.forward })
+			onTestFinished(() => backbone.destroy())
+			const provider = new InferProvider({ backbone, ...entry.provider })
+			const thrown = captureError(() => provider.measure(entry.messages, undefined, entry.options))
+			const rejected = await provider
+				.generate(entry.messages, SIGNAL, undefined, entry.options)
+				.catch((error: unknown) => error)
+			expect(isInferError(rejected) && rejected.code).toBe(entry.code)
+			expect(isInferError(thrown) && [thrown.code, thrown.message, thrown.context]).toStrictEqual(
+				isInferError(rejected) && [rejected.code, rejected.message, rejected.context],
+			)
+			expect(recording.commands.calls).toStrictEqual([])
+		},
+	)
+
+	it("throws the error a turn rejects with where the format's parse refuses the request its render accepts", async () => {
+		const inner = new Qwen35Format()
+		const options = await createBackboneOptions(HYBRID_CHAT, 128)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const backbone = new Backbone({ ...options, forward: recording.forward })
+		onTestFinished(() => backbone.destroy())
+		const provider = new InferProvider({
+			backbone,
+			format: {
+				render: (messages, chat) => inner.render(messages, chat),
+				frame: (messages, chat) => inner.frame(messages, chat),
+				parse: () => {
+					throw new InferError('This format parses no reply.', { code: 'UNSUPPORTED' })
+				},
+			},
+		})
+		const thrown = captureError(() => provider.measure(PROVIDER_MESSAGES))
+		const rejected = await provider
+			.generate(PROVIDER_MESSAGES, SIGNAL)
+			.catch((error: unknown) => error)
+		expect(isInferError(rejected) && [rejected.code, rejected.message]).toStrictEqual([
+			'UNSUPPORTED',
+			'This format parses no reply.',
+		])
+		expect(isInferError(thrown) && [thrown.code, thrown.message]).toStrictEqual([
+			'UNSUPPORTED',
+			'This format parses no reply.',
+		])
+		expect(recording.commands.calls).toStrictEqual([])
+	})
+
+	it('measures a prompt with an image that is not square and one that is as a turn reports it, with no encode and no forward', async () => {
+		const recording = createRecordingExecutor(createSerialExecutor())
+		const decoder = createRecordingExecutor(createSerialExecutor())
+		const { backbone, encoder } = await createImageChat(recording.executor, decoder.executor)
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const provider = new InferProvider({
+			backbone,
+			encoder,
+			format: createQwen35Format(),
+			sampler: { temperature: 0 },
+			limit: 1,
+		})
+		const images = [
+			encodeBase64(createPNGEncoder(buildSyntheticRaster(20, 8)).encode()),
+			IMAGE_CHAT_FILES.color.slice(IMAGE_CHAT_FILES.color.indexOf(',') + 1),
+		]
+		const messages: readonly Message[] = [
+			{ id: 'm1', role: 'user', content: 'Compare them.', images },
+		]
+		const rows = provider.measure(messages)
+		expect([recording.multiplies.count, decoder.multiplies.count]).toStrictEqual([0, 0])
+		const result = await provider.generate(messages, SIGNAL)
+		const { tokenizer } = backbone
+		const head = tokenizer.encode('<|im_start|>user\n')
+		const tail = tokenizer.encode(' Compare them.<|im_end|>\n<|im_start|>assistant\n<think>\n')
+		expect(computeImageGrid(20, 8, IMAGE_CHAT_PROJECTOR)).toMatchObject({ columns: 5, rows: 2 })
+		expect(computeImageGrid(13, 11, IMAGE_CHAT_PROJECTOR)).toMatchObject({ columns: 3, rows: 3 })
+		expect(rows).toBe(head.length + 4 + 5 * 2 + 3 * 3 + tail.length)
+		expect(result.usage?.prompt).toBe(rows)
+	})
+
+	it('measures an image prompt of more rows than the backbone holds, which a turn refuses for its length', async () => {
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const provider = new InferProvider({ backbone, encoder, format: createQwen35Format() })
+		const image = IMAGE_CHAT_FILES.color.slice(IMAGE_CHAT_FILES.color.indexOf(',') + 1)
+		const messages: readonly Message[] = [
+			{
+				id: 'm1',
+				role: 'user',
+				content: 'What is this?',
+				images: Array.from({ length: 24 }, () => image),
+			},
+		]
+		expect(provider.measure(messages)).toBe(305)
+		await expect(provider.generate(messages, SIGNAL)).rejects.toMatchObject({
+			code: 'ARGUMENT',
+			context: { rows: 305 },
+		})
+	})
+
+	it('measures an image whose header reads and whose bytes fail to decode, which a turn rejects with FORMAT', async () => {
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const provider = new InferProvider({ backbone, encoder, format: createQwen35Format() })
+		const whole = requireValue(
+			decodeBase64(IMAGE_CHAT_FILES.color.slice(IMAGE_CHAT_FILES.color.indexOf(',') + 1)),
+		)
+		const messages: readonly Message[] = [
+			{
+				id: 'm1',
+				role: 'user',
+				content: 'What is this?',
+				images: [encodeBase64(whole.subarray(0, 33))],
+			},
+		]
+		expect(provider.measure(messages)).toBe(52)
+		await expect(provider.generate(messages, SIGNAL)).rejects.toMatchObject({ code: 'FORMAT' })
+	})
+
+	it.each(MEASURE_IMAGE_REFUSALS)(
+		'throws the error a turn rejects with for %s, with no encode and no forward',
+		async (_name, image, code) => {
+			const recording = createRecordingExecutor(createSerialExecutor())
+			const decoder = createRecordingExecutor(createSerialExecutor())
+			const { backbone, encoder } = await createImageChat(recording.executor, decoder.executor)
+			onTestFinished(async () => {
+				await Promise.all([backbone.destroy(), encoder.destroy()])
+			})
+			const provider = new InferProvider({ backbone, encoder, format: createQwen35Format() })
+			const messages: readonly Message[] = [
+				{ id: 'm1', role: 'user', content: 'What is this?', images: [image] },
+			]
+			const thrown = captureError(() => provider.measure(messages))
+			const rejected = await provider.generate(messages, SIGNAL).catch((error: unknown) => error)
+			expect(isInferError(rejected) && rejected.code).toBe(code)
+			expect(isInferError(thrown) && [thrown.code, thrown.message, thrown.context]).toStrictEqual(
+				isInferError(rejected) && [rejected.code, rejected.message, rejected.context],
+			)
+			expect([recording.multiplies.count, decoder.multiplies.count]).toStrictEqual([0, 0])
+		},
+	)
 })

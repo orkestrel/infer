@@ -493,7 +493,10 @@ import {
 	trimGoSpace,
 	typeToolArgument,
 	buildImageSequence,
+	buildProviderSequence,
 	checkImageChatOptions,
+	checkImageTokens,
+	collectImageFiles,
 	createEncoder,
 	createQwen35Format,
 	encodeImageFiles,
@@ -853,6 +856,7 @@ import {
 	QWEN35_ARGUMENT_TYPES,
 	QWEN35_REFUND_JSON,
 	QWEN35_REFUND_TOOL,
+	QWEN35_RENDERS,
 	buildImageChatBase,
 	createThinklessTokenizer,
 	buildTinyHybridChatBase,
@@ -8161,6 +8165,65 @@ describe('checkGeneration', () => {
 				'A generation refuses its input: its limit is of type string, not a positive integer.',
 		})
 	})
+
+	it.each([[0], [4], [40], [[]], [[0]], [[4, 9]], [[9, 4, 4, 0, 40]]])(
+		'admits a prefix of %j, a non-negative integer or a list of them',
+		(prefix) => {
+			expect(checkGeneration([1, 2, 3], { prefix }, TINY_ARCHITECTURE, 12)).toBeUndefined()
+		},
+	)
+
+	it.each([
+		[-1, 'its prefix is -1, not a non-negative integer or a list of them'],
+		[1.5, 'its prefix is 1.5, not a non-negative integer or a list of them'],
+		[Number.NaN, 'its prefix is NaN, not a non-negative integer or a list of them'],
+		[[4, -1], 'entry 1 of its prefix is -1, not a non-negative integer'],
+		[[1.5], 'entry 0 of its prefix is 1.5, not a non-negative integer'],
+		[[Number.NaN], 'entry 0 of its prefix is NaN, not a non-negative integer'],
+		[
+			[2, 4, Number.POSITIVE_INFINITY],
+			'entry 2 of its prefix is Infinity, not a non-negative integer',
+		],
+	] as const)(
+		'refuses a prefix of %j with ARGUMENT, the option as its context, and a message that names the fault',
+		(prefix, fault) => {
+			expect(
+				captureError(() => checkGeneration([1, 2, 3], { prefix }, TINY_ARCHITECTURE, 12)),
+			).toMatchObject({
+				code: 'ARGUMENT',
+				context: { prefix },
+				message: `A generation refuses its input: ${fault}.`,
+			})
+		},
+	)
+
+	it('refuses a prefix that is neither a number nor a list, and a list entry that is no number, naming its type', () => {
+		expect(
+			captureError(() =>
+				invokeUnchecked(undefined, checkGeneration, [[1], { prefix: '8' }, TINY_ARCHITECTURE, 12]),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { prefix: '8' },
+			message:
+				'A generation refuses its input: its prefix is of type string, not a non-negative integer or a list of them.',
+		})
+		expect(
+			captureError(() =>
+				invokeUnchecked(undefined, checkGeneration, [
+					[1],
+					{ prefix: [2, '8'] },
+					TINY_ARCHITECTURE,
+					12,
+				]),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { prefix: [2, '8'] },
+			message:
+				'A generation refuses its input: entry 1 of its prefix is of type string, not a non-negative integer.',
+		})
+	})
 })
 
 describe('readDrafterArchitecture', () => {
@@ -9847,6 +9910,65 @@ describe('encodeImages', () => {
 	})
 })
 
+describe('collectImageFiles', () => {
+	it('returns the bytes of every image of a conversation, in conversation order', () => {
+		const one = Uint8Array.of(1, 2, 3)
+		const two = Uint8Array.of(4, 5)
+		const three = Uint8Array.of(6)
+		expect(
+			collectImageFiles([
+				{ id: 'm1', role: 'user', content: 'a', images: [encodeBase64(one), encodeBase64(two)] },
+				{ id: 'm2', role: 'assistant', content: 'b' },
+				{ id: 'm3', role: 'user', content: 'c', images: [encodeBase64(three)] },
+			]),
+		).toStrictEqual([one, two, three])
+	})
+
+	it('returns no file for a conversation without images', () => {
+		expect(collectImageFiles(PROVIDER_MESSAGES)).toStrictEqual([])
+		expect(collectImageFiles([{ id: 'm1', role: 'user', content: 'a', images: [] }])).toStrictEqual(
+			[],
+		)
+	})
+
+	it('refuses texts that are not canonical Base64 with ARGUMENT, naming each by its message and index', () => {
+		const error = captureError(() =>
+			collectImageFiles([
+				{ id: 'm1', role: 'user', content: 'a', images: ['AQID', '%%%%'] },
+				{ id: 'm2', role: 'user', content: 'b', images: ['AQI'] },
+			]),
+		)
+		expect(isInferError(error) && [error.code, error.message, error.context]).toStrictEqual([
+			'ARGUMENT',
+			'An infer provider refuses its request: the images 1 of "m1", 0 of "m2" are not canonical Base64 text.',
+			{
+				images: [
+					{ message: 'm1', index: 1 },
+					{ message: 'm2', index: 0 },
+				],
+			},
+		])
+	})
+})
+
+describe('checkImageTokens', () => {
+	it('admits a grid whose tokens reach the limit', () => {
+		expect(checkImageTokens({ width: 16, height: 16, columns: 4, rows: 4 }, 16)).toBeUndefined()
+		expect(checkImageTokens({ width: 20, height: 8, columns: 5, rows: 2 }, 16)).toBeUndefined()
+	})
+
+	it('refuses a grid of more tokens than the limit with ARGUMENT, naming its tokens and the limit', () => {
+		const error = captureError(() =>
+			checkImageTokens({ width: 32, height: 32, columns: 8, rows: 8 }, 16),
+		)
+		expect(isInferError(error) && [error.code, error.message, error.context]).toStrictEqual([
+			'ARGUMENT',
+			'An encoder refuses the image: the image takes 64 tokens, more than the limit of 16.',
+			{ tokens: 64, limit: 16 },
+		])
+	})
+})
+
 describe('encodeImageFiles', () => {
 	const files = import.meta.glob<string>('../../fixtures/png/{rgb8,palette8}.png', {
 		query: '?inline',
@@ -10536,6 +10658,62 @@ describe('buildImageSequence', () => {
 		).toMatchObject({
 			code: 'FORMAT',
 		})
+	})
+})
+
+describe('buildProviderSequence', () => {
+	it('builds the sequence buildImageSequence builds from a framed prompt, its literal ranges kept as text', async () => {
+		const backbone = await createBackbone(new MemorySource(buildImageChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 8,
+		})
+		onTestFinished(() => backbone.destroy())
+		const { tokenizer } = backbone
+		const one = await buildSequenceImage(2, 1, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+		const text = '<|im_start|>user\n[img-0] a<|im_end|>b<|im_end|>\n'
+		const framed = { text, literal: [{ start: 26, end: 36 }] }
+		const built = buildProviderSequence(tokenizer, framed, [one])
+		expect(text.slice(26, 36)).toBe('<|im_end|>')
+		expect(built).toStrictEqual(buildImageSequence(tokenizer, text, [one], framed.literal))
+		expect(built).not.toStrictEqual(buildImageSequence(tokenizer, text, [one]))
+	})
+
+	it('keeps the last rows a limit names, as truncateSequence cuts them, and every row without one', async () => {
+		const backbone = await createBackbone(new MemorySource(buildImageChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 8,
+		})
+		onTestFinished(() => backbone.destroy())
+		const { tokenizer } = backbone
+		const one = await buildSequenceImage(2, 1, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+		const framed = { text: '<|im_start|>user\n[img-0] Compare them.<|im_end|>\n', literal: [] }
+		const whole = buildProviderSequence(tokenizer, framed, [one])
+		const rows = countSequenceRows(whole)
+		expect(buildProviderSequence(tokenizer, framed, [one], rows)).toStrictEqual(whole)
+		expect(buildProviderSequence(tokenizer, framed, [one], 6)).toStrictEqual(
+			truncateSequence(whole, 6),
+		)
+		expect(countSequenceRows(buildProviderSequence(tokenizer, framed, [one], 6))).toBe(6)
+		expect(rows).toBeGreaterThan(6)
+	})
+
+	it('fills the rows of an encoded image for an image that holds its grid and no values', async () => {
+		const backbone = await createBackbone(new MemorySource(buildImageChatBase()), {
+			executor: createSerialExecutor(),
+			strict: true,
+			limit: 8,
+		})
+		onTestFinished(() => backbone.destroy())
+		const { tokenizer } = backbone
+		const one = await buildSequenceImage(2, 1, TINY_HYBRID_ARCHITECTURE.dimension, 3)
+		const framed = { text: '<|im_start|>user\n[img-0] Compare them.<|im_end|>\n', literal: [] }
+		const stand = { grid: one.grid, values: new Float32Array(0), digest: one.digest }
+		expect(countSequenceRows(buildProviderSequence(tokenizer, framed, [stand]))).toBe(
+			countSequenceRows(buildProviderSequence(tokenizer, framed, [one])),
+		)
+		expect(one.values.length).toBeGreaterThan(0)
 	})
 })
 
@@ -13283,6 +13461,61 @@ describe('renderQwen35Prompt', () => {
 		expect(renderQwen35Prompt(messages, [], false)).toBe(
 			'<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n',
 		)
+	})
+
+	it('ends after the last message when closed, opening no reply and closing a last assistant turn', () => {
+		const user = [{ id: 'm1', role: 'user' as const, content: 'Hi' }]
+		const replied = [...user, { id: 'm2', role: 'assistant' as const, content: 'Hel' }]
+		expect(renderQwen35Prompt(user, [], true, true)).toBe('<|im_start|>user\nHi<|im_end|>\n')
+		expect(renderQwen35Prompt(user, [], false, true)).toBe('<|im_start|>user\nHi<|im_end|>\n')
+		expect(renderQwen35Prompt(replied, [], false, true)).toBe(
+			'<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHel<|im_end|>\n',
+		)
+		expect(renderQwen35Prompt(replied, [], false)).toBe(
+			'<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHel',
+		)
+		expect(renderQwen35Prompt(user, [], true, false)).toBe(renderQwen35Prompt(user, [], true))
+		expect(
+			renderQwen35Prompt([{ id: 'm1', role: 'system', content: 'Be brief.' }], [], true, true),
+		).toBe('<|im_start|>system\nBe brief.<|im_end|>\n')
+		expect(renderQwen35Prompt([], [], true, true)).toBe('')
+	})
+
+	it.each(QWEN35_RENDERS)(
+		'writes $name closed as buildQwen35Prompt writes its trusted closed text',
+		(fixture) => {
+			const tools = (fixture.tools ?? []).map((tool) => buildGoTool(tool))
+			const think = fixture.think ?? true
+			expect(renderQwen35Prompt(fixture.messages, tools, think, true)).toBe(
+				buildQwen35Prompt(fixture.messages, tools, think, true, true).text,
+			)
+			expect(renderQwen35Prompt(fixture.messages, tools, think)).toBe(fixture.expected)
+		},
+	)
+})
+
+describe('buildQwen35Prompt', () => {
+	it('frames a closed conversation with its literal ranges inside the text, and the open one as before', () => {
+		const user = [{ id: 'm1', role: 'user' as const, content: 'Hi' }]
+		const replied = [...user, { id: 'm2', role: 'assistant' as const, content: 'Hel' }]
+		expect(buildQwen35Prompt(user, [], false, false, true)).toStrictEqual({
+			text: '<|im_start|>user\nHi<|im_end|>\n',
+			literal: [{ start: 17, end: 19 }],
+		})
+		expect(buildQwen35Prompt(replied, [], false, false, true)).toStrictEqual({
+			text: '<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHel<|im_end|>\n',
+			literal: [
+				{ start: 17, end: 19 },
+				{ start: 52, end: 55 },
+			],
+		})
+		expect(buildQwen35Prompt(user, [], false, false, false)).toStrictEqual(
+			buildQwen35Prompt(user, [], false),
+		)
+		expect(buildQwen35Prompt(user, [], false, true, true)).toStrictEqual({
+			text: '<|im_start|>user\nHi<|im_end|>\n',
+			literal: [],
+		})
 	})
 })
 

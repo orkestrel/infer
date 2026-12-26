@@ -60,7 +60,12 @@ const FENCE_LINES: readonly string[] = Object.freeze([
 	'sampler.seed // 7',
 	"const run = createAgent(provider).stream({ prompt: { content: 'Where is my refund?' } })",
 	"// '<|im_start|>user\\nWhere is order 7?<|im_end|>\\n<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n'",
+	"// '<|im_start|>user\\nWhere is order 7?<|im_end|>\\n'",
+	'prompt.startsWith(closed) // true',
 	"parser.result.content // 'It ships today.'",
+	'const measured = provider.measure(messages)',
+	'measured === turn.usage?.prompt // true',
+	"measured < backbone.limit // true: a turn refuses a prompt of the backbone's limit or more rows",
 	"deltas.join('') === result.content // true",
 	"result.usage?.completion // 16, the cap the provider's limit sets",
 	'provider.model === `infer:${backbone.digest}` // true',
@@ -463,10 +468,31 @@ await new GuideCommand({
 			expect(prompt).toBe(
 				'<|im_start|>user\nWhere is order 7?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n',
 			)
+			const closed = format.render(messages, { think: false, closed: true })
+			expect(closed).toBe('<|im_start|>user\nWhere is order 7?<|im_end|>\n')
+			expect(prompt.startsWith(closed)).toBe(true)
 			const parser = format.parse(messages, { think: false })
 			parser.read('It ships today.')
 			parser.stop()
 			expect(parser.result.content).toBe('It ships today.')
+		})
+
+		it("measures a user turn's rows on the tiny chat base and reads the same count from the turn", async () => {
+			const backbone = await createBackbone(new MemorySource(buildTinyChatBase()), {
+				executor: createSerialExecutor(),
+				strict: true,
+			})
+			try {
+				const provider = createInferProvider({ backbone, sampler: { temperature: 0 }, limit: 16 })
+				const messages = [{ id: 'm1', role: 'user' as const, content: 'Where is my refund?' }]
+				const measured = provider.measure(messages)
+				const turn = await provider.generate(messages, AbortSignal.timeout(10_000))
+				expect(measured).toBe(turn.usage?.prompt)
+				expect(measured).toBeGreaterThan(0)
+				expect(measured).toBeLessThan(backbone.limit)
+			} finally {
+				await backbone.destroy()
+			}
 		})
 
 		it('streams a reply through createAgent with an infer provider on the tiny chat base', async () => {

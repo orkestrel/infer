@@ -163,7 +163,8 @@ export class Speculator implements SpeculatorInterface {
 	 * a verdict whose `past` differs from the round's or whose `accepted` exceeds its proposals; with
 	 * the `ARGUMENT` code as `checkGeneration` states and for a settled token outside the vocabulary,
 	 * before the round emits or yields; with the `ABORT` code when the signal aborts; and with the
-	 * `DESTROYED` code after `destroy`. The options' `drafter` and `slot` are not read.
+	 * `DESTROYED` code after `destroy`. The options' `drafter` and `slot` are not read, and a `prefix`
+	 * `checkGeneration` admits, one count or a list, keeps no snapshot.
 	 *
 	 * @param sequence - The prompt's token ids
 	 * @param options - The sampler and the cap on generated tokens

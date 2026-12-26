@@ -1,6 +1,7 @@
 import type { RangeHandlerOptions } from './types.js'
-import { computePieces, PIECE_LIMIT } from '@src/core'
+import { computePieces } from '@src/core'
 import { parseRange } from '@orkestrel/server'
+import { RANGE_PIECE } from './constants.js'
 
 /**
  * Answers one request for a model file, whole or by byte range.
@@ -10,7 +11,8 @@ import { parseRange } from '@orkestrel/server'
  * with the requested bytes, `416` when no requested byte lies in the file, and `200` otherwise. A
  * `HEAD` request ignores `Range` and takes the `200` headers with no body. The body streams one
  * source read per piece, as the response is consumed, under the request's signal; a failing read
- * errors the body, after the status and headers are set. `options.piece` is not checked here;
+ * errors the body, after the status and headers are set. A piece is `options.piece` bytes at most,
+ * and `RANGE_PIECE` where the options name none. `options.piece` is not checked here;
  * `createRangeHandler` checks it.
  *
  * @param request - The request
@@ -28,7 +30,7 @@ export async function serveRange(
 	request: Request,
 	options: RangeHandlerOptions,
 ): Promise<Response> {
-	const { source, piece = PIECE_LIMIT } = options
+	const { source, piece = RANGE_PIECE } = options
 	const head = request.method === 'HEAD'
 	const range = head
 		? undefined

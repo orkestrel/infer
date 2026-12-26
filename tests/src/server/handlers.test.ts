@@ -1,6 +1,7 @@
 import type { LoopbackInterface } from '@orkestrel/test/server'
 import { createHTTPSource, HTTPSource, InferError } from '@src/core'
-import { createFileSource, createRangeHandler, serveRange } from '@src/server'
+import { createFileSource, createRangeHandler, RANGE_PIECE, serveRange } from '@src/server'
+import { requireValue, waitForDelay } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
 import { executeSync } from '@orkestrel/process/server'
 import { statSync, truncateSync, writeFileSync } from 'node:fs'
@@ -104,6 +105,53 @@ describe('serveRange', () => {
 			[5, 10],
 			[15, 10],
 			[25, 5],
+		])
+	})
+
+	it('reads one megabyte piece at a time, in order, for a whole file whose options name no piece', async () => {
+		const file = Uint8Array.from({ length: 2 * RANGE_PIECE + 1 }, (_, index) => index % 251)
+		const recording = createRecordingSource(file)
+		const response = await serveRange(new Request(address), { source: recording.source })
+		expect(response.status).toBe(200)
+		expect(Buffer.from(await response.arrayBuffer()).equals(file)).toBe(true)
+		expect(RANGE_PIECE).toBe(1_048_576)
+		expect(recording.recorder.calls).toStrictEqual([
+			[0, 1_048_576],
+			[1_048_576, 1_048_576],
+			[2_097_152, 1],
+		])
+	})
+
+	it('reads a piece only as its consumer asks for the body, so an answer holds no more than the piece it gave and the one it queued', async () => {
+		const file = Uint8Array.from({ length: 5 * RANGE_PIECE }, (_, index) => index % 251)
+		const recording = createRecordingSource(file)
+		const response = await serveRange(new Request(address), { source: recording.source })
+		const reader = requireValue(response.body, 'the body').getReader()
+		const first = await reader.read()
+		// No event ends a read the body does not make, so the wait gives a read ahead 50 ms to land.
+		await waitForDelay(50)
+		const taken = recording.recorder.calls.length
+		await reader.cancel()
+		expect(first.value?.byteLength).toBe(RANGE_PIECE)
+		expect(taken).toBeLessThanOrEqual(2)
+		expect(recording.recorder.calls.slice(0, 1)).toStrictEqual([[0, RANGE_PIECE]])
+		expect(recording.recorder.calls.length).toBeLessThan(5)
+	})
+
+	it("reads megabyte pieces from a range's first byte when its options name no piece", async () => {
+		const file = Uint8Array.from({ length: 2 * RANGE_PIECE + 1 }, (_, index) => index % 251)
+		const recording = createRecordingSource(file)
+		const response = await serveRange(
+			new Request(address, { headers: { range: 'bytes=1048570-2097151' } }),
+			{ source: recording.source },
+		)
+		expect(response.status).toBe(206)
+		expect(
+			Buffer.from(await response.arrayBuffer()).equals(file.subarray(1_048_570, 2_097_152)),
+		).toBe(true)
+		expect(recording.recorder.calls).toStrictEqual([
+			[1_048_570, 1_048_576],
+			[2_097_146, 6],
 		])
 	})
 

@@ -1344,6 +1344,119 @@ describe('BatchScheduler prefix boundary', () => {
 		expect([first, second]).toStrictEqual([expectedFirst, expectedSecond])
 	})
 
+	it('ends a hybrid prefill chunk on each block-aligned count of a prefix list, writes back no chunk after the last, and resumes a conversation at the deepest boundary it shares, with the reference tokens', async () => {
+		const fx = await createBatchSchedulerFixture(HYBRID_BASE, config)
+		onTestFinished(() => fx.destroy())
+		const opened = [...one, 15, 16, 17]
+		const other = [...two, 25, 26, 27]
+		const stepped = [...one, 31, 32, 33, 34, 35]
+		const [first] = await collectGeneration(
+			fx.scheduler.generate(opened, { limit: 1, prefix: [one.length, system.length] }),
+		)
+		// The 10-row and 14-row counts round down to the 8 rows of 2 whole blocks and the 12 of 3.
+		expect(fx.calls.calls.map(([call]) => [call.pasts, call.rows, call.writebacks])).toStrictEqual([
+			[[0], 8, [true]],
+			[[8], 4, [true]],
+			[[12], 5, [false]],
+		])
+		expect(fx.scheduler.stats().prefixes).toBe(3)
+		const branched = fx.calls.calls.length
+		const [second] = await collectGeneration(
+			fx.scheduler.generate(other, { limit: 1, prefix: [system.length, two.length] }),
+		)
+		// The other conversation shares the first boundary alone, and keeps its own second one.
+		expect(
+			fx.calls.calls.slice(branched).map(([call]) => [call.pasts, call.rows, call.writebacks]),
+		).toStrictEqual([
+			[[8], 4, [true]],
+			[[12], 5, [false]],
+		])
+		const resumed = fx.calls.calls.length
+		const [third] = await collectGeneration(
+			fx.scheduler.generate(stepped, { limit: 1, prefix: [system.length, 18] }),
+		)
+		// The first conversation's next step resumes at its second boundary and keeps one at 16 rows.
+		expect(
+			fx.calls.calls.slice(resumed).map(([call]) => [call.pasts, call.rows, call.writebacks]),
+		).toStrictEqual([
+			[[12], 4, [true]],
+			[[16], 3, [false]],
+		])
+		const [expectedFirst] = await collectGeneration(fx.reference.generate(opened, { limit: 1 }))
+		const [expectedSecond] = await collectGeneration(fx.reference.generate(other, { limit: 1 }))
+		const [expectedThird] = await collectGeneration(fx.reference.generate(stepped, { limit: 1 }))
+		expect([first, second, third]).toStrictEqual([expectedFirst, expectedSecond, expectedThird])
+	})
+
+	it.each([
+		{
+			steps: 3,
+			held: 4,
+			start: 'the head',
+			calls: [
+				[[8], 4, [true]],
+				[[12], 5, [false]],
+			],
+		},
+		{
+			steps: 4,
+			held: 5,
+			start: 'row 0',
+			calls: [
+				[[0], 8, [true]],
+				[[8], 4, [true]],
+				[[12], 5, [false]],
+			],
+		},
+	])(
+		'runs a new conversation over a shared head from $start after a loop of $steps steps, whose $held boundaries its prefixes of 4 bounds, with the reference tokens',
+		async ({ steps, calls }) => {
+			const fx = await createBatchSchedulerFixture(HYBRID_BASE, { ...config, limit: 32 })
+			onTestFinished(() => fx.destroy())
+			const loop = Array.from({ length: steps }, (_step, step) =>
+				Array.from({ length: 4 * (step + 1) }, (_turn, index) => 100 + index),
+			)
+			// Each step names the head and its conversation, which round down to 8 rows and to 4 more a
+			// step. The snapshot used least recently drops first, and that is the head's.
+			for (const turns of loop) {
+				await collectGeneration(
+					fx.scheduler.generate([...system, ...turns, 15, 16, 17], {
+						limit: 1,
+						prefix: [system.length, system.length + turns.length],
+					}),
+				)
+			}
+			const looped = fx.calls.calls.length
+			const fresh = [...two, 25, 26, 27]
+			const [drawn] = await collectGeneration(
+				fx.scheduler.generate(fresh, { limit: 1, prefix: [system.length, two.length] }),
+			)
+			expect(
+				fx.calls.calls.slice(looped).map(([call]) => [call.pasts, call.rows, call.writebacks]),
+			).toStrictEqual(calls)
+			const [expected] = await collectGeneration(fx.reference.generate(fresh, { limit: 1 }))
+			expect(drawn).toStrictEqual(expected)
+		},
+	)
+
+	it.each([[[4, -1]], [[1.5]], [[Number.NaN]]])(
+		'refuses a generation prefix list of %j with ARGUMENT and the list as its context',
+		async (value) => {
+			const fx = await createBatchSchedulerFixture(LLAMA_BASE, { slots: 1 })
+			onTestFinished(() => fx.destroy())
+			const refusal = await fx.scheduler
+				.generate([1, 2, 3], { prefix: value })
+				.next()
+				.catch((caught: unknown) => caught)
+			expect(refusal).toMatchObject({
+				code: 'ARGUMENT',
+				message: expect.stringContaining('prefix'),
+				context: { prefix: value },
+			})
+			expect(fx.calls.count).toBe(0)
+		},
+	)
+
 	it('still writes back every prefill chunk and snapshots each chunk end of a hybrid prompt without a prefix', async () => {
 		const fx = await createBatchSchedulerFixture(HYBRID_BASE, config)
 		onTestFinished(() => fx.destroy())

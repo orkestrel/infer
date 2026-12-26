@@ -204,6 +204,7 @@ import {
 	buildSpeedShape,
 	computeMedian,
 	createRecordingBackbone,
+	createReplayBackbone,
 	INSTRUCT_360M_GENERATION_CASES,
 	readGenerationSpeed,
 	readSpeedRun,
@@ -1946,6 +1947,44 @@ describe('setup completion and generation fixtures', () => {
 		await expect(inner.predict(prompt)).rejects.toMatchObject({
 			code: 'DESTROYED',
 		})
+	})
+
+	it('answers each generation of a replay backbone with its scripted reply, records the prompt and the options it was given, and runs no forward for it', async () => {
+		const options = await createBackboneOptions(buildTinyChatBase(), 12)
+		const recording = createRecordingForward(new KernelForward(pickKernelForwardOptions(options)))
+		const inner = new Backbone({ ...options, forward: recording.forward })
+		onTestFinished(() => inner.destroy())
+		const { backbone, generations } = createReplayBackbone(inner, 'ok')
+		expect([backbone.architecture, backbone.digest, backbone.tokenizer]).toStrictEqual([
+			inner.architecture,
+			inner.digest,
+			inner.tokenizer,
+		])
+		expect([backbone.strict, backbone.limit]).toStrictEqual([true, 12])
+		const prompt = backbone.tokenizer.encode('hello world')
+		const named = { limit: 3, prefix: [2, 4] }
+		expect(await collectGeneration(backbone.generate(prompt, named))).toStrictEqual([
+			inner.tokenizer.encode('ok'),
+			'end',
+		])
+		expect(await collectGeneration(backbone.generate([7, 8]))).toStrictEqual([
+			inner.tokenizer.encode('ok'),
+			'end',
+		])
+		expect(inner.tokenizer.encode('ok')).not.toHaveLength(0)
+		expect(generations.calls).toStrictEqual([
+			[prompt, named],
+			[[7, 8], undefined],
+		])
+		// A generation nobody steps is not recorded, and none of them reached the forward.
+		backbone.generate(prompt)
+		expect(generations.count).toBe(2)
+		expect(recording.commands.calls).toStrictEqual([])
+		expect(matchesBits(await backbone.predict(prompt), await inner.predict(prompt))).toBe(true)
+		expect(recording.commands.calls).toStrictEqual([
+			['predict', 0],
+			['predict', prompt.length - 1],
+		])
 	})
 
 	it('`collectHeardGeneration` pairs each yielded token with the count its recorder held at the yield', async () => {

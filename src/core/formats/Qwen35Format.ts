@@ -15,7 +15,9 @@ import { Qwen35Parser } from './Qwen35Parser.js'
  * @remarks
  * `render` builds each tool as `buildGoTool` builds it, takes thinking on when `think` is absent, as
  * Ollama resolves a request's `think` for this renderer, and writes the prompt as
- * `renderQwen35Prompt` writes it. A tool definition Ollama's request decoder refuses, and a tool
+ * `renderQwen35Prompt` writes it. With the options' `closed` set, `render` and `frame` end the
+ * text after the last message's end marker, as `renderQwen35Prompt` and `buildQwen35Prompt` state.
+ * A tool definition Ollama's request decoder refuses, and a tool
  * argument that is not a JSON value, refuse with the `ARGUMENT` code. `parse` returns a
  * `Qwen35Parser` over the same tools that opens in reasoning when thinking is on and the
  * conversation does not end with an assistant message that holds content, as Ollama's parser
@@ -30,10 +32,11 @@ import { Qwen35Parser } from './Qwen35Parser.js'
  */
 export class Qwen35Format implements ChatFormatInterface {
 	/**
-	 * Renders a conversation into prompt text that opens the assistant's reply.
+	 * Renders a conversation into prompt text, which opens the assistant's reply unless the options
+	 * close it.
 	 *
 	 * @param messages - The conversation, in order
-	 * @param options - The reasoning switch and the advertised tools
+	 * @param options - The reasoning switch, the advertised tools, and whether the render ends closed
 	 * @returns The prompt text
 	 */
 	render(messages: readonly Message[], options: ChatFormatOptions = {}): string {
@@ -41,6 +44,7 @@ export class Qwen35Format implements ChatFormatInterface {
 			messages,
 			(options.tools ?? []).map((tool) => buildGoTool(tool)),
 			options.think ?? true,
+			options.closed ?? false,
 		)
 	}
 
@@ -48,7 +52,7 @@ export class Qwen35Format implements ChatFormatInterface {
 	 * Frames a conversation into prompt text and the UTF-16 ranges of its untrusted literal content.
 	 *
 	 * @param messages - The conversation, in order
-	 * @param options - The reasoning switch and the advertised tools
+	 * @param options - The reasoning switch, the advertised tools, and whether the render ends closed
 	 * @returns The prompt text and its literal ranges
 	 */
 	frame(messages: readonly Message[], options: ChatFormatOptions = {}): ChatFormatResult {
@@ -57,6 +61,7 @@ export class Qwen35Format implements ChatFormatInterface {
 			(options.tools ?? []).map((tool) => buildGoTool(tool)),
 			options.think ?? true,
 			false,
+			options.closed ?? false,
 		)
 	}
 
