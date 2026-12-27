@@ -5107,7 +5107,7 @@ export const FORWARD_CHUNK: number = 320
 
 /**
  * Holds the row at which a pass of a graphics forward's `predict` runs half of its `chunk` rows,
- * when its options name no `taper`: 1280.
+ * when its options name no `taper`: 4096.
  *
  * @remarks
  * A pass from row `start` runs `max(1, round(chunk × taper / (taper + start)))` rows, as
@@ -5117,10 +5117,10 @@ export const FORWARD_CHUNK: number = 320
  *
  * @example
  * ```ts
- * FORWARD_TAPER // 1280
+ * FORWARD_TAPER // 4096
  * ```
  */
-export const FORWARD_TAPER: number = 1280
+export const FORWARD_TAPER: number = 4096
 
 /**
  * Holds the most submissions of one graphics forward command the device holds unfinished: 2.
@@ -14119,8 +14119,8 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
  * `select`, and `route` bind the state as words; `outer` binds it read-only beside its `outGrad`
  * slot; `lora` and `adamw` bind their adapter and optimizer slots read-write. Every program runs 64
  * invocations except `outer`, `routeFused`, `expertBucket`, `multiplyLora`, `lora.projectFast`,
- * `attend.decode`, `attend.slotDecode`, `attend.slotsDecode`, `attend.slotsF16Decode`, and
- * `attend.slotsQ8_0Decode`, which run 256. `rotate` splits into `main`, `inverse`, and `shift`, `copy` into `main`, `slot`,
+ * `attend.decode`, `attend.slotDecode`, `attend.slotsDecode`, `attend.slotsF16Decode`,
+ * `attend.slotsQ8_0Fast`, and `attend.slotsQ8_0Decode`, which run 256. `rotate` splits into `main`, `inverse`, and `shift`, `copy` into `main`, `slot`,
  * `slots`, `slotsF16`, and `slotsQ8_0`, `addNorm` into `main` and `fast`,
  * `convolve` and `recur` into `main`, `slot`, and `slots`, `attend` into strict 2-pass `main`,
  * `slot`, and `slots` plus fast 1-pass tiled `fast`, `slotFast`, `slotsFast`, `slotsF16Fast`,
@@ -15621,234 +15621,239 @@ var<workgroup> kvTile: array<f32, 1040>;
 			name: 'attend.slotsQ8_0Fast',
 			entry: {
 				name: 'main',
-				size: [64, 1, 1],
+				size: [256, 1, 1],
 				source: /* wgsl */ `
 	let local = invocation.local_invocation_index;
 	let kvGroups = (shape.heads + shape.ratio - 1u) / shape.ratio;
+	let qTileCount = (shape.count + 15u) >> 4u;
 	let item = readPlace(dispatch);
-	let inRange = item < shape.count * kvGroups;
-	let token = item / kvGroups;
+	let inRange = item < qTileCount * kvGroups;
+	let qTile = item / kvGroups;
 	let bundle = item % kvGroups;
+	let tokBase = qTile * 16u;
 	let headStart = bundle * shape.ratio;
-	let entry = table[1u] + select(0u, token, inRange) * 2u;
-	let slot = select(0xffffffffu, table[entry], inRange);
-	let live = inRange && slot != 0xffffffffu;
-	let slotBase = select(0u, slot * table[0u], live);
-	let rowPositions = select(0u, table[entry + 1u] + 1u, live);
-	let bound = select(0u, shape.past, inRange);
-	let headBlocks = shape.width >> 5u;
-	let headWords = shape.width >> 1u;
-	let keyByte0 = (shape.keys + slotBase) * 4u + bundle * headBlocks * 34u;
-	let valByte0 = (shape.values + slotBase) * 4u + bundle * headBlocks * 34u;
-	let rowBytes = shape.span * 4u;
-	let r = local >> 4u;
-	let p = local & 15u;
-	for (var rBase = 0u; rBase < shape.ratio; rBase += 4u) {
-		let rCount = min(4u, shape.ratio - rBase);
-		for (var rLoad = 0u; rLoad < rCount; rLoad += 1u) {
-			let qIdx = headStart + rBase + rLoad;
-			let query = shape.queries + token * shape.queryStride + qIdx * shape.queryPitch;
-			for (var slot = 0u; slot < 8u; slot += 1u) {
-				let lane = local + 64u * slot;
-				if (lane >= shape.width) {
-					break;
+	if (local < 16u) {
+		let tok = tokBase + local;
+		let tokLive = inRange && tok < shape.count;
+		let entry = table[1u] + select(0u, tok, tokLive) * 2u;
+		let sl = select(0xffffffffu, table[entry], tokLive);
+		let rowActive = tokLive && sl != 0xffffffffu;
+		q8RowSlot[local] = sl;
+		q8RowPos[local] = select(0u, min(shape.past, table[entry + 1u] + 1u), rowActive);
+	}
+	workgroupBarrier();
+	if (local == 0u) {
+		var anyLive = false;
+		var same = true;
+		var firstSlot = 0xffffffffu;
+		var maxPos = 0u;
+		for (var q = 0u; q < 16u; q += 1u) {
+			let sl = q8RowSlot[q];
+			let rp = q8RowPos[q];
+			if (sl != 0xffffffffu && rp > 0u) {
+				if (!anyLive) {
+					anyLive = true;
+					firstSlot = sl;
+				} else if (sl != firstSlot) {
+					same = false;
 				}
-				if (live && qIdx < shape.heads) {
-					qShared[rLoad * shape.width + lane] = state[query + lane];
-				}
+				maxPos = max(maxPos, rp);
 			}
 		}
-		workgroupBarrier();
-		var runningPeak0 = -3.4028234663852886e38;
-		var runningPeak1 = -3.4028234663852886e38;
-		var runningPeak2 = -3.4028234663852886e38;
-		var runningPeak3 = -3.4028234663852886e38;
-		var sums0: array<vec2<f32>, 4>;
-		var sums1: array<vec2<f32>, 4>;
-		var sums2: array<vec2<f32>, 4>;
-		var sums3: array<vec2<f32>, 4>;
-		var mass0 = 0.0;
-		var mass1 = 0.0;
-		var mass2 = 0.0;
-		var mass3 = 0.0;
-		for (var start = 0u; start < bound; start += 64u) {
-			let subBound = min(4u, (bound - start + 15u) >> 4u);
-			for (var sub = 0u; sub < subBound; sub += 1u) {
-				let subStart = start + sub * 16u;
-				var accScore = 0.0;
-				for (var dBase = 0u; dBase < shape.width; dBase += 64u) {
-					let dLen = min(64u, shape.width - dBase);
-					for (var pIdx = 0u; pIdx < 16u; pIdx += 1u) {
-						let pos = subStart + pIdx;
-						if (live && pos < rowPositions && local < dLen) {
-							let bIdx = (dBase + local) >> 5u;
-							let bByte = keyByte0 + pos * rowBytes + bIdx * 34u;
+		q8SameSlot = select(0u, 1u, anyLive && same);
+		q8TileMaxPos = maxPos;
+		q8SlotBase = select(0u, firstSlot * table[0u], anyLive && same);
+	}
+	let uSameSlot = workgroupUniformLoad(&q8SameSlot);
+	let uTileMaxPos = workgroupUniformLoad(&q8TileMaxPos);
+	let uSlotBase = workgroupUniformLoad(&q8SlotBase);
+	let scaleBits = bitcast<f32>(shape.scale);
+	if (shape.width == 64u && uSameSlot == 1u) {
+		let qRow = local >> 2u;
+		let qTokLocal = qRow >> 2u;
+		let rOff = qRow & 3u;
+		let dGroup = local & 3u;
+		let myTok = tokBase + qTokLocal;
+		let myRowPos = q8RowPos[qTokLocal];
+		let keyWord0 = shape.keys + uSlotBase + bundle * 17u;
+		let valWord0 = shape.values + uSlotBase + bundle * 17u;
+		let rowWords = shape.span;
+		let tilePosOff = local >> 4u;
+		let tileVecIdx = local & 15u;
+		let tileBlk = tileVecIdx >> 3u;
+		let tileSub = tileVecIdx & 7u;
+		let dOff = dGroup * 4u;
+		for (var rBase = 0u; rBase < shape.ratio; rBase += 4u) {
+			let rCount = min(4u, shape.ratio - rBase);
+			let myHead = headStart + rBase + rOff;
+			let myLive = inRange && myTok < shape.count && rOff < rCount && myHead < shape.heads && myRowPos > 0u;
+			var q0 = vec4<f32>(0.0);
+			var q1 = vec4<f32>(0.0);
+			var q2 = vec4<f32>(0.0);
+			var q3 = vec4<f32>(0.0);
+			if (myLive) {
+				let qBase = shape.queries + myTok * shape.queryStride + myHead * shape.queryPitch + dGroup * 16u;
+				q0 = vec4<f32>(state[qBase], state[qBase + 1u], state[qBase + 2u], state[qBase + 3u]);
+				q1 = vec4<f32>(state[qBase + 4u], state[qBase + 5u], state[qBase + 6u], state[qBase + 7u]);
+				q2 = vec4<f32>(state[qBase + 8u], state[qBase + 9u], state[qBase + 10u], state[qBase + 11u]);
+				q3 = vec4<f32>(state[qBase + 12u], state[qBase + 13u], state[qBase + 14u], state[qBase + 15u]);
+			}
+			var peak = -3.4028234663852886e38;
+			var mass = 0.0;
+			var o0 = vec4<f32>(0.0);
+			var o1 = vec4<f32>(0.0);
+			var o2 = vec4<f32>(0.0);
+			var o3 = vec4<f32>(0.0);
+			for (var tileStart = 0u; tileStart < uTileMaxPos; tileStart += 16u) {
+				let loadPos = tileStart + tilePosOff;
+				if (loadPos < uTileMaxPos) {
+					let kw = keyWord0 + loadPos * rowWords;
+					let vw = valWord0 + loadPos * rowWords;
+					if (tileBlk == 0u) {
+						let scK = unpack2x16float(cache[kw]).x;
+						let rawK = readUnalignedWord(cache[kw + tileSub], cache[kw + tileSub + 1u], 2u);
+						q8TileK[local] = vec4<f32>(unpackSignedBytes(rawK)) * scK;
+						let scV = unpack2x16float(cache[vw]).x;
+						let rawV = readUnalignedWord(cache[vw + tileSub], cache[vw + tileSub + 1u], 2u);
+						q8TileV[local] = vec4<f32>(unpackSignedBytes(rawV)) * scV;
+					} else {
+						let scK = unpack2x16float(cache[kw + 8u]).y;
+						q8TileK[local] = vec4<f32>(unpackSignedBytes(cache[kw + 9u + tileSub])) * scK;
+						let scV = unpack2x16float(cache[vw + 8u]).y;
+						q8TileV[local] = vec4<f32>(unpackSignedBytes(cache[vw + 9u + tileSub])) * scV;
+					}
+				}
+				workgroupBarrier();
+				let tileLen = min(16u, uTileMaxPos - tileStart);
+				for (var t = 0u; t < tileLen; t += 1u) {
+					let kvBase = t * 16u + dOff;
+					let part =
+						dot(q0, q8TileK[kvBase]) +
+						dot(q1, q8TileK[kvBase + 1u]) +
+						dot(q2, q8TileK[kvBase + 2u]) +
+						dot(q3, q8TileK[kvBase + 3u]);
+					let total = sumRow4(invocation, dispatch, part);
+					if (myLive && tileStart + t < myRowPos) {
+						let score = total * scaleBits;
+						let nextPeak = max(peak, score);
+						let alpha = select(0.0, exp(peak - nextPeak), mass > 0.0);
+						let beta = exp(score - nextPeak);
+						mass = mass * alpha + beta;
+						peak = nextPeak;
+						o0 = o0 * alpha + q8TileV[kvBase] * beta;
+						o1 = o1 * alpha + q8TileV[kvBase + 1u] * beta;
+						o2 = o2 * alpha + q8TileV[kvBase + 2u] * beta;
+						o3 = o3 * alpha + q8TileV[kvBase + 3u] * beta;
+					}
+				}
+				workgroupBarrier();
+			}
+			if (myLive) {
+				let inv = select(0.0, 1.0 / mass, mass > 0.0);
+				let dst = shape.destination + myTok * shape.destinationStride + myHead * 64u + dGroup * 16u;
+				let r0 = o0 * inv;
+				let r1 = o1 * inv;
+				let r2 = o2 * inv;
+				let r3 = o3 * inv;
+				state[dst] = r0.x;
+				state[dst + 1u] = r0.y;
+				state[dst + 2u] = r0.z;
+				state[dst + 3u] = r0.w;
+				state[dst + 4u] = r1.x;
+				state[dst + 5u] = r1.y;
+				state[dst + 6u] = r1.z;
+				state[dst + 7u] = r1.w;
+				state[dst + 8u] = r2.x;
+				state[dst + 9u] = r2.y;
+				state[dst + 10u] = r2.z;
+				state[dst + 11u] = r2.w;
+				state[dst + 12u] = r3.x;
+				state[dst + 13u] = r3.y;
+				state[dst + 14u] = r3.z;
+				state[dst + 15u] = r3.w;
+			}
+		}
+	} else {
+		let headBlocks = shape.width >> 5u;
+		let rowBytes = shape.span * 4u;
+		let pOff = local >> 2u;
+		let pLane = local & 3u;
+		for (var qOff = 0u; qOff < 16u; qOff += 1u) {
+			let tok = tokBase + qOff;
+			for (var rOff = 0u; rOff < shape.ratio; rOff += 1u) {
+				let qIdx = headStart + rOff;
+				let rowActive = inRange && tok < shape.count && qIdx < shape.heads && q8RowSlot[qOff] != 0xffffffffu && q8RowPos[qOff] > 0u;
+				if (local == 0u) {
+					q8TileMaxPos = select(0u, q8RowPos[qOff], rowActive);
+					q8SlotBase = select(0u, q8RowSlot[qOff] * table[0u], rowActive);
+				}
+				let fPositions = workgroupUniformLoad(&q8TileMaxPos);
+				let fSlotBase = workgroupUniformLoad(&q8SlotBase);
+				if (fPositions == 0u) {
+					continue;
+				}
+				if (local < 64u && local * 4u < shape.width) {
+					let qBase = shape.queries + tok * shape.queryStride + qIdx * shape.queryPitch + local * 4u;
+					q8TileK[local] = vec4<f32>(state[qBase], state[qBase + 1u], state[qBase + 2u], state[qBase + 3u]);
+				}
+				workgroupBarrier();
+				let keyByte0 = (shape.keys + fSlotBase) * 4u + bundle * headBlocks * 34u;
+				let valByte0 = (shape.values + fSlotBase) * 4u + bundle * headBlocks * 34u;
+				var peak = -3.4028234663852886e38;
+				var mass = 0.0;
+				var acc = 0.0;
+				for (var start = 0u; start < fPositions; start += 64u) {
+					let pos = start + pOff;
+					var part = 0.0;
+					if (pos < fPositions) {
+						let kRowByte = keyByte0 + pos * rowBytes;
+						for (var d = pLane * 4u; d < shape.width; d += 16u) {
+							let bByte = kRowByte + (d >> 5u) * 34u;
 							let scPair = unpack2x16float(cache[bByte >> 2u]);
 							let sc = select(scPair.x, scPair.y, (bByte & 2u) != 0u);
-							let cAddr = bByte + 2u + (local & 31u);
-							let code = signByte(readWordByte(cache[cAddr >> 2u], cAddr));
-							kvTile[pIdx * 65u + local] = f32(code) * sc;
-						}
-					}
-					workgroupBarrier();
-					if (live && r < rCount && subStart + p < rowPositions) {
-						let qOff = r * shape.width + dBase;
-						let kOff = p * 65u;
-						var d = 0u;
-						for (; d + 4u <= dLen; d += 4u) {
-							let qv = vec4<f32>(
-								qShared[qOff + d],
-								qShared[qOff + d + 1u],
-								qShared[qOff + d + 2u],
-								qShared[qOff + d + 3u],
-							);
+							let cAddr = bByte + 2u + (d & 31u);
+							let qv = q8TileK[d >> 2u];
 							let kv = vec4<f32>(
-								kvTile[kOff + d],
-								kvTile[kOff + d + 1u],
-								kvTile[kOff + d + 2u],
-								kvTile[kOff + d + 3u],
-							);
-							accScore = accScore + dot(qv, kv);
+								f32(signByte(readWordByte(cache[cAddr >> 2u], cAddr))),
+								f32(signByte(readWordByte(cache[(cAddr + 1u) >> 2u], cAddr + 1u))),
+								f32(signByte(readWordByte(cache[(cAddr + 2u) >> 2u], cAddr + 2u))),
+								f32(signByte(readWordByte(cache[(cAddr + 3u) >> 2u], cAddr + 3u))),
+							) * sc;
+							part = part + dot(qv, kv);
 						}
-						for (; d < dLen; d += 1u) {
-							accScore = accScore + qShared[qOff + d] * kvTile[kOff + d];
+					}
+					let total = sumRow4(invocation, dispatch, part);
+					if (pLane == 0u) {
+						q8TileV[pOff].x = total * scaleBits;
+					}
+					workgroupBarrier();
+					let tileLen = min(64u, fPositions - start);
+					if (local < shape.width) {
+						let vBlkOff = (local >> 5u) * 34u;
+						let vSub = local & 31u;
+						for (var t = 0u; t < tileLen; t += 1u) {
+							let score = q8TileV[t].x;
+							let nextPeak = max(peak, score);
+							let alpha = select(0.0, exp(peak - nextPeak), mass > 0.0);
+							let beta = exp(score - nextPeak);
+							mass = mass * alpha + beta;
+							peak = nextPeak;
+							let bByte = valByte0 + (start + t) * rowBytes + vBlkOff;
+							let scPair = unpack2x16float(cache[bByte >> 2u]);
+							let sc = select(scPair.x, scPair.y, (bByte & 2u) != 0u);
+							let cAddr = bByte + 2u + vSub;
+							let val = f32(signByte(readWordByte(cache[cAddr >> 2u], cAddr))) * sc;
+							acc = acc * alpha + beta * val;
 						}
 					}
 					workgroupBarrier();
 				}
-				if (r < rCount) {
-					gqaMasses[r * 64u + sub * 16u + p] = accScore * bitcast<f32>(shape.scale);
+				if (local < shape.width) {
+					let dst = shape.destination + tok * shape.destinationStride + qIdx * shape.width + local;
+					state[dst] = select(0.0, acc / mass, mass > 0.0);
 				}
+				workgroupBarrier();
 			}
-			workgroupBarrier();
-			let inside = start < rowPositions;
-			let hasPos = start + local < rowPositions;
-			let sc0 = select(-3.4028234663852886e38, gqaMasses[local], hasPos);
-			let tp0 = peakRow(invocation, dispatch, sc0);
-			let np0 = max(runningPeak0, tp0);
-			if (start > 0u && inside) {
-				let rs0 = exp(runningPeak0 - np0);
-				mass0 = mass0 * rs0;
-				for (var slot = 0u; slot < 4u; slot += 1u) { sums0[slot] = sums0[slot] * rs0; }
-			}
-			runningPeak0 = select(runningPeak0, np0, inside);
-			gqaMasses[local] = select(0.0, exp(sc0 - np0), hasPos);
-			if (rCount > 1u) {
-				let sc1 = select(-3.4028234663852886e38, gqaMasses[64u + local], hasPos);
-				let tp1 = peakRow(invocation, dispatch, sc1);
-				let np1 = max(runningPeak1, tp1);
-				if (start > 0u && inside) {
-					let rs1 = exp(runningPeak1 - np1);
-					mass1 = mass1 * rs1;
-					for (var slot = 0u; slot < 4u; slot += 1u) { sums1[slot] = sums1[slot] * rs1; }
-				}
-				runningPeak1 = select(runningPeak1, np1, inside);
-				gqaMasses[64u + local] = select(0.0, exp(sc1 - np1), hasPos);
-			}
-			if (rCount > 2u) {
-				let sc2 = select(-3.4028234663852886e38, gqaMasses[128u + local], hasPos);
-				let tp2 = peakRow(invocation, dispatch, sc2);
-				let np2 = max(runningPeak2, tp2);
-				if (start > 0u && inside) {
-					let rs2 = exp(runningPeak2 - np2);
-					mass2 = mass2 * rs2;
-					for (var slot = 0u; slot < 4u; slot += 1u) { sums2[slot] = sums2[slot] * rs2; }
-				}
-				runningPeak2 = select(runningPeak2, np2, inside);
-				gqaMasses[128u + local] = select(0.0, exp(sc2 - np2), hasPos);
-			}
-			if (rCount > 3u) {
-				let sc3 = select(-3.4028234663852886e38, gqaMasses[192u + local], hasPos);
-				let tp3 = peakRow(invocation, dispatch, sc3);
-				let np3 = max(runningPeak3, tp3);
-				if (start > 0u && inside) {
-					let rs3 = exp(runningPeak3 - np3);
-					mass3 = mass3 * rs3;
-					for (var slot = 0u; slot < 4u; slot += 1u) { sums3[slot] = sums3[slot] * rs3; }
-				}
-				runningPeak3 = select(runningPeak3, np3, inside);
-				gqaMasses[192u + local] = select(0.0, exp(sc3 - np3), hasPos);
-			}
-			workgroupBarrier();
-			let reach = select(0u, min(64u, rowPositions - start), inside);
-			for (var at = 0u; at < reach; at += 1u) {
-				let w0 = gqaMasses[at];
-				let w1 = gqaMasses[64u + at];
-				let w2 = gqaMasses[128u + at];
-				let w3 = gqaMasses[192u + at];
-				mass0 = mass0 + w0;
-				if (rCount > 1u) { mass1 = mass1 + w1; }
-				if (rCount > 2u) { mass2 = mass2 + w2; }
-				if (rCount > 3u) { mass3 = mass3 + w3; }
-				let rowByte = valByte0 + (start + at) * rowBytes;
-				for (var slot = 0u; slot < 4u; slot += 1u) {
-					let pair = local + 64u * slot;
-					if (pair >= headWords) {
-						break;
-					}
-					let d0 = pair * 2u;
-					let bByte = rowByte + (d0 >> 5u) * 34u;
-					let scPair = unpack2x16float(cache[bByte >> 2u]);
-					let sc = select(scPair.x, scPair.y, (bByte & 2u) != 0u);
-					let cAddr = bByte + 2u + (d0 & 31u);
-					let half = readWordHalf(cache[cAddr >> 2u], cAddr >> 1u);
-					let vp = vec2<f32>(f32(signByte(half)), f32(signByte(half >> 8u))) * sc;
-					sums0[slot] = sums0[slot] + w0 * vp;
-					if (rCount > 1u) { sums1[slot] = sums1[slot] + w1 * vp; }
-					if (rCount > 2u) { sums2[slot] = sums2[slot] + w2 * vp; }
-					if (rCount > 3u) { sums3[slot] = sums3[slot] + w3 * vp; }
-				}
-			}
-			workgroupBarrier();
-		}
-		if (live) {
-			let rowDst = shape.destination + token * shape.destinationStride + (headStart + rBase) * shape.width;
-			if (headStart + rBase < shape.heads) {
-				let inv0 = 1.0 / mass0;
-				for (var slot = 0u; slot < 4u; slot += 1u) {
-					let pair = local + 64u * slot;
-					if (pair >= headWords) { break; }
-					let out = sums0[slot] * inv0;
-					state[rowDst + pair * 2u] = out.x;
-					state[rowDst + pair * 2u + 1u] = out.y;
-				}
-			}
-			if (rCount > 1u && headStart + rBase + 1u < shape.heads) {
-				let dst1 = rowDst + shape.width;
-				let inv1 = 1.0 / mass1;
-				for (var slot = 0u; slot < 4u; slot += 1u) {
-					let pair = local + 64u * slot;
-					if (pair >= headWords) { break; }
-					let out = sums1[slot] * inv1;
-					state[dst1 + pair * 2u] = out.x;
-					state[dst1 + pair * 2u + 1u] = out.y;
-				}
-			}
-			if (rCount > 2u && headStart + rBase + 2u < shape.heads) {
-				let dst2 = rowDst + 2u * shape.width;
-				let inv2 = 1.0 / mass2;
-				for (var slot = 0u; slot < 4u; slot += 1u) {
-					let pair = local + 64u * slot;
-					if (pair >= headWords) { break; }
-					let out = sums2[slot] * inv2;
-					state[dst2 + pair * 2u] = out.x;
-					state[dst2 + pair * 2u + 1u] = out.y;
-				}
-			}
-			if (rCount > 3u && headStart + rBase + 3u < shape.heads) {
-				let dst3 = rowDst + 3u * shape.width;
-				let inv3 = 1.0 / mass3;
-				for (var slot = 0u; slot < 4u; slot += 1u) {
-					let pair = local + 64u * slot;
-					if (pair >= headWords) { break; }
-					let out = sums3[slot] * inv3;
-					state[dst3 + pair * 2u] = out.x;
-					state[dst3 + pair * 2u + 1u] = out.y;
-				}
-			}
-		}
-		if (rBase + 4u < shape.ratio) {
-			workgroupBarrier();
 		}
 	}
 `,
@@ -15862,13 +15867,23 @@ var<workgroup> kvTile: array<f32, 1040>;
 			uses: [
 				WGSL_PLACE,
 				WGSL_BYTES,
-				FORWARD_FRAGMENTS.peakRow,
+				createWGSLReduce({
+					workgroup: 256,
+					width: 4,
+					operation: 'sum',
+					element: 'f32',
+					name: 'sumRow4',
+				}),
 				createWGSLFragment({
-					name: 'attentionFastShared',
+					name: 'attentionQ8FastShared',
 					source: /* wgsl */ `
-var<workgroup> gqaMasses: array<f32, 256>;
-var<workgroup> qShared: array<f32, 2048>;
-var<workgroup> kvTile: array<f32, 1040>;
+var<workgroup> q8TileK: array<vec4<f32>, 256>;
+var<workgroup> q8TileV: array<vec4<f32>, 256>;
+var<workgroup> q8RowPos: array<u32, 16>;
+var<workgroup> q8RowSlot: array<u32, 16>;
+var<workgroup> q8SameSlot: u32;
+var<workgroup> q8TileMaxPos: u32;
+var<workgroup> q8SlotBase: u32;
 `,
 				}),
 			],
@@ -16204,24 +16219,18 @@ var<workgroup> kvTile: array<f32, 1040>;
 				size: [256, 1, 1],
 				source: /* wgsl */ `
 	let local = invocation.local_invocation_index;
-	let warp = local / 32u;
-	let lane = local % 32u;
 	let item = readPlace(dispatch);
 	let inRange = item < shape.count * shape.heads;
 	let token = item / shape.heads;
 	let headIdx = item % shape.heads;
 	let bundle = headIdx / shape.ratio;
 	let width = shape.width;
-	let headBlocks = width >> 5u;
 	let entry = table[1u] + select(0u, token, inRange) * 2u;
 	let slot = select(0xffffffffu, table[entry], inRange);
 	let live = inRange && slot != 0xffffffffu;
 	let slotBase = select(0u, slot * table[0u], live);
 	let rowPositions = select(0u, min(shape.past, table[entry + 1u] + 1u), live);
 	let query = shape.queries + token * shape.queryStride + headIdx * shape.queryPitch;
-	let keyByte0 = (shape.keys + slotBase) * 4u + bundle * headBlocks * 34u;
-	let valByte0 = (shape.values + slotBase) * 4u + bundle * headBlocks * 34u;
-	let rowBytes = shape.span * 4u;
 	if (live && local < width) {
 		qDecode[local] = state[query + local];
 	}
@@ -16229,52 +16238,148 @@ var<workgroup> kvTile: array<f32, 1040>;
 		wRowPositions = rowPositions;
 	}
 	let positions = workgroupUniformLoad(&wRowPositions);
-	let iters = (positions + 7u) >> 3u;
-	var wPeak = -3.4028234663852886e38;
-	var wMass = 0.0;
-	var wOut = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-	for (var step = 0u; step < iters; step += 1u) {
-		let pos = step * 8u + warp;
-		let hasPos = live && pos < positions;
-		var dotSum = 0.0;
-		if (hasPos) {
-			let kRowByte = keyByte0 + pos * rowBytes;
-			for (var b = 0u; b < headBlocks; b += 1u) {
-				let bByte = kRowByte + b * 34u;
-				let scPair = unpack2x16float(cache[bByte >> 2u]);
-				let sc = select(scPair.x, scPair.y, (bByte & 2u) != 0u);
-				let cAddr = bByte + 2u + lane;
-				let code = signByte(readWordByte(cache[cAddr >> 2u], cAddr));
-				dotSum = dotSum + qDecode[b * 32u + lane] * (f32(code) * sc);
+	if (width == 64u) {
+		let worker = local >> 3u;
+		let subLane = local & 7u;
+		let q0 = vec4<f32>(
+			qDecode[subLane * 4u],
+			qDecode[subLane * 4u + 1u],
+			qDecode[subLane * 4u + 2u],
+			qDecode[subLane * 4u + 3u],
+		);
+		let q1 = vec4<f32>(
+			qDecode[32u + subLane * 4u],
+			qDecode[32u + subLane * 4u + 1u],
+			qDecode[32u + subLane * 4u + 2u],
+			qDecode[32u + subLane * 4u + 3u],
+		);
+		let keyWord0 = shape.keys + slotBase + bundle * 17u;
+		let valWord0 = shape.values + slotBase + bundle * 17u;
+		let rowWords = shape.span;
+		let scaleBits = bitcast<f32>(shape.scale);
+		let iters = (positions + 31u) >> 5u;
+		var peak = -3.4028234663852886e38;
+		var mass = 0.0;
+		var acc0 = vec4<f32>(0.0);
+		var acc1 = vec4<f32>(0.0);
+		for (var step = 0u; step < iters; step += 1u) {
+			let pos = step * 32u + worker;
+			let hasPos = live && pos < positions;
+			var partial = 0.0;
+			if (hasPos) {
+				let kw = keyWord0 + pos * rowWords;
+				let scK0 = unpack2x16float(cache[kw]).x;
+				let rawK0 = readUnalignedWord(cache[kw + subLane], cache[kw + subLane + 1u], 2u);
+				let k0 = vec4<f32>(unpackSignedBytes(rawK0)) * scK0;
+				let scK1 = unpack2x16float(cache[kw + 8u]).y;
+				let k1 = vec4<f32>(unpackSignedBytes(cache[kw + 9u + subLane])) * scK1;
+				partial = dot(q0, k0) + dot(q1, k1);
+			}
+			let score = sumRow8(invocation, dispatch, partial) * scaleBits;
+			if (hasPos) {
+				let nextPeak = max(peak, score);
+				let alpha = select(0.0, exp(peak - nextPeak), mass > 0.0);
+				let beta = exp(score - nextPeak);
+				mass = mass * alpha + beta;
+				peak = nextPeak;
+				let vw = valWord0 + pos * rowWords;
+				let scV0 = unpack2x16float(cache[vw]).x;
+				let rawV0 = readUnalignedWord(cache[vw + subLane], cache[vw + subLane + 1u], 2u);
+				let v0 = vec4<f32>(unpackSignedBytes(rawV0)) * scV0;
+				let scV1 = unpack2x16float(cache[vw + 8u]).y;
+				let v1 = vec4<f32>(unpackSignedBytes(cache[vw + 9u + subLane])) * scV1;
+				acc0 = acc0 * alpha + v0 * beta;
+				acc1 = acc1 * alpha + v1 * beta;
 			}
 		}
-		let score = warpSum32(invocation, dispatch, dotSum) * bitcast<f32>(shape.scale);
-		if (hasPos) {
-			let nextPeak = max(wPeak, score);
-			let alpha = select(0.0, exp(wPeak - nextPeak), wMass > 0.0);
-			let beta = exp(score - nextPeak);
-			wMass = wMass * alpha + beta;
-			wPeak = nextPeak;
-			let vRowByte = valByte0 + pos * rowBytes;
-			for (var b = 0u; b < headBlocks; b += 1u) {
-				let bByte = vRowByte + b * 34u;
-				let scPair = unpack2x16float(cache[bByte >> 2u]);
-				let sc = select(scPair.x, scPair.y, (bByte & 2u) != 0u);
-				let cAddr = bByte + 2u + lane;
-				let code = signByte(readWordByte(cache[cAddr >> 2u], cAddr));
-				wOut[b] = wOut[b] * alpha + beta * (f32(code) * sc);
+		if (subLane == 0u) {
+			wPeaks32[worker] = peak;
+			wMasses32[worker] = mass;
+		}
+		let outBase = worker * 64u + subLane * 4u;
+		wOuts[outBase] = acc0.x;
+		wOuts[outBase + 1u] = acc0.y;
+		wOuts[outBase + 2u] = acc0.z;
+		wOuts[outBase + 3u] = acc0.w;
+		wOuts[outBase + 32u] = acc1.x;
+		wOuts[outBase + 33u] = acc1.y;
+		wOuts[outBase + 34u] = acc1.z;
+		wOuts[outBase + 35u] = acc1.w;
+		workgroupBarrier();
+		if (live && local < 64u) {
+			var gPeak = -3.4028234663852886e38;
+			for (var w = 0u; w < 32u; w += 1u) {
+				if (wMasses32[w] > 0.0) {
+					gPeak = max(gPeak, wPeaks32[w]);
+				}
+			}
+			var gMass = 0.0;
+			var gVal = 0.0;
+			for (var w = 0u; w < 32u; w += 1u) {
+				let wm = wMasses32[w];
+				if (wm > 0.0) {
+					let f = exp(wPeaks32[w] - gPeak);
+					gMass = gMass + wm * f;
+					gVal = gVal + wOuts[w * 64u + local] * f;
+				}
+			}
+			let dst = shape.destination + token * shape.destinationStride + headIdx * 64u;
+			state[dst + local] = select(0.0, gVal / gMass, gMass > 0.0);
+		}
+	} else {
+		let warp = local / 32u;
+		let lane = local % 32u;
+		let headBlocks = width >> 5u;
+		let keyByte0 = (shape.keys + slotBase) * 4u + bundle * headBlocks * 34u;
+		let valByte0 = (shape.values + slotBase) * 4u + bundle * headBlocks * 34u;
+		let rowBytes = shape.span * 4u;
+		let iters = (positions + 7u) >> 3u;
+		var wPeak = -3.4028234663852886e38;
+		var wMass = 0.0;
+		var wOut = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+		for (var step = 0u; step < iters; step += 1u) {
+			let pos = step * 8u + warp;
+			let hasPos = live && pos < positions;
+			var dotSum = 0.0;
+			if (hasPos) {
+				let kRowByte = keyByte0 + pos * rowBytes;
+				for (var b = 0u; b < headBlocks; b += 1u) {
+					let bByte = kRowByte + b * 34u;
+					let scPair = unpack2x16float(cache[bByte >> 2u]);
+					let sc = select(scPair.x, scPair.y, (bByte & 2u) != 0u);
+					let cAddr = bByte + 2u + lane;
+					let code = signByte(readWordByte(cache[cAddr >> 2u], cAddr));
+					dotSum = dotSum + qDecode[b * 32u + lane] * (f32(code) * sc);
+				}
+			}
+			let score = warpSum32(invocation, dispatch, dotSum) * bitcast<f32>(shape.scale);
+			if (hasPos) {
+				let nextPeak = max(wPeak, score);
+				let alpha = select(0.0, exp(wPeak - nextPeak), wMass > 0.0);
+				let beta = exp(score - nextPeak);
+				wMass = wMass * alpha + beta;
+				wPeak = nextPeak;
+				let vRowByte = valByte0 + pos * rowBytes;
+				for (var b = 0u; b < headBlocks; b += 1u) {
+					let bByte = vRowByte + b * 34u;
+					let scPair = unpack2x16float(cache[bByte >> 2u]);
+					let sc = select(scPair.x, scPair.y, (bByte & 2u) != 0u);
+					let cAddr = bByte + 2u + lane;
+					let code = signByte(readWordByte(cache[cAddr >> 2u], cAddr));
+					wOut[b] = wOut[b] * alpha + beta * (f32(code) * sc);
+				}
 			}
 		}
+		if (lane == 0u) {
+			wPeaks[warp] = wPeak;
+			wMasses[warp] = wMass;
+		}
+		for (var b = 0u; b < headBlocks; b += 1u) {
+			wOuts[warp * 256u + b * 32u + lane] = wOut[b];
+		}
+		workgroupBarrier();
+		finishAttendDecode(live, local, width, token, headIdx);
 	}
-	if (lane == 0u) {
-		wPeaks[warp] = wPeak;
-		wMasses[warp] = wMass;
-	}
-	for (var b = 0u; b < headBlocks; b += 1u) {
-		wOuts[warp * 256u + b * 32u + lane] = wOut[b];
-	}
-	workgroupBarrier();
-	finishAttendDecode(live, local, width, token, headIdx);
 `,
 			},
 			slots: {
@@ -16288,6 +16393,20 @@ var<workgroup> kvTile: array<f32, 1040>;
 				WGSL_BYTES,
 				FORWARD_FRAGMENTS.attendDecodeState,
 				FORWARD_FRAGMENTS.attendDecode,
+				createWGSLReduce({
+					workgroup: 256,
+					width: 8,
+					operation: 'sum',
+					element: 'f32',
+					name: 'sumRow8',
+				}),
+				createWGSLFragment({
+					name: 'attendQ8DecodeState',
+					source: /* wgsl */ `
+var<workgroup> wPeaks32: array<f32, 32>;
+var<workgroup> wMasses32: array<f32, 32>;
+`,
+				}),
 			],
 		}),
 	}),

@@ -29119,7 +29119,8 @@ export function buildAttendPass(
 						? 1
 						: 0
 	const useGroupedFast = variantCode === 1 || (variantCode === 0 && (mode === 2 || mode === 3))
-	const groupItems = useGroupedFast ? count * Math.ceil(heads / Math.max(1, ratio)) : count * heads
+	const qTiles = useGroupedFast && mode === 3 ? Math.ceil(count / 16) : count
+	const groupItems = useGroupedFast ? qTiles * Math.ceil(heads / Math.max(1, ratio)) : count * heads
 	const baseParameters = [
 		query.offset,
 		query.stride,
@@ -39368,9 +39369,10 @@ export function fusePasses(
 			if (variant === 0) {
 				const ratio = Math.max(1, p0.parameters[11] ?? 1)
 				const kvGroups = Math.ceil(heads / ratio)
+				const qTiles = mode === 3 ? Math.ceil(count / 16) : count
 				output.push({
 					...p0,
-					groups: computePassGroups(count * kvGroups, limits),
+					groups: computePassGroups(qTiles * kvGroups, limits),
 					parameters: [...p0.parameters.slice(0, 14), 1, ...p0.parameters.slice(15)],
 				})
 				cursor[0] = i + 1

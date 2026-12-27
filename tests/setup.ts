@@ -24781,6 +24781,51 @@ export function buildQ8HybridSlotTestBase(): Uint8Array<ArrayBuffer> {
 }
 
 /**
+ * Builds a minimal 1-layer Llama model (`F32` weights) matching `1.06B`'s `head = 64` and `ratio = 4`
+ * GQA geometry (`hidden = 256`, `queries = 4`, `groups = 1`, `span = 64`) for `D2a` and `P1` tests.
+ *
+ * @returns The imported GGUF model bytes
+ */
+export function buildQ8Head64TestBase(): Uint8Array<ArrayBuffer> {
+	const hidden = 256
+	const kv = 64
+	const ffn = 512
+	const specs: ReadonlyArray<readonly [string, readonly number[]]> = [
+		['model.embed_tokens.weight', [264, hidden]],
+		['model.layers.0.input_layernorm.weight', [hidden]],
+		['model.layers.0.self_attn.q_proj.weight', [hidden, hidden]],
+		['model.layers.0.self_attn.k_proj.weight', [kv, hidden]],
+		['model.layers.0.self_attn.v_proj.weight', [kv, hidden]],
+		['model.layers.0.self_attn.o_proj.weight', [hidden, hidden]],
+		['model.layers.0.post_attention_layernorm.weight', [hidden]],
+		['model.layers.0.mlp.gate_proj.weight', [ffn, hidden]],
+		['model.layers.0.mlp.up_proj.weight', [ffn, hidden]],
+		['model.layers.0.mlp.down_proj.weight', [hidden, ffn]],
+		['model.norm.weight', [hidden]],
+	]
+	return importBase(
+		buildFixtureSafetensors(
+			specs.map(([name, shape], index) => {
+				const count = shape.reduce((acc, dim) => acc * dim, 1)
+				const vals = Float32Array.from(buildFixtureValues(index, count), (v) =>
+					name.endsWith('norm.weight') ? 1 + v / 120 : v / 256,
+				)
+				return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
+			}),
+		),
+		buildFixtureTokenizerJSON(),
+		buildConfigJSON({
+			hidden_size: hidden,
+			intermediate_size: ffn,
+			num_attention_heads: 4,
+			num_key_value_heads: 1,
+			num_hidden_layers: 1,
+			max_position_embeddings: 128,
+		}),
+	)
+}
+
+/**
  * Creates an in-memory mock `GPUDevice` with byte-backed buffers, copy tracking, compiled shader
  * label recording, and bind-group entry inspection for CPU-only WebGPU unit tests.
  *

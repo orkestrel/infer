@@ -82,6 +82,7 @@ import {
 	buildHybridMetadata,
 	buildHybridTensors,
 	buildMoEBase,
+	buildQ8Head64TestBase,
 	buildQ8HybridSlotTestBase,
 	buildQ8SlotTestBase,
 	buildSectionEntry,
@@ -7959,4 +7960,133 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			expect(Array.from(advResult.logits)).toStrictEqual(refLogits)
 		},
 	)
+
+	it('matches strict reference and 0-ULP subgroup parity on head=64 ratio=4 Q8_0 D2a and P1', async () => {
+		const base = buildQ8Head64TestBase()
+		const limit = 96
+		const prefill20 = Array.from({ length: 20 }, (_unused, index) => (index % 120) + 1)
+		const prefill40 = Array.from({ length: 40 }, (_unused, index) => ((index * 3) % 120) + 1)
+
+		const strictOpts = await createBackboneOptions(base, limit)
+		const sgOpts = await createBackboneOptions(base, limit)
+		const noSgOpts = await createBackboneOptions(base, limit)
+		await Promise.all([
+			strictOpts.executor.destroy(),
+			sgOpts.executor.destroy(),
+			noSgOpts.executor.destroy(),
+		])
+		const [strictOpen, sgOpen, noSgOpen] = await Promise.all([
+			openPassDevice(),
+			openPassDevice(),
+			openPassDevice(),
+		])
+		const strictFwd = new GraphicsForward(strictOpen.device, {
+			context: { ...strictOpts.context, strict: true },
+			weights: strictOpts.weights,
+		})
+		const sgFwd = new GraphicsForward(sgOpen.device, {
+			context: { ...sgOpts.context, strict: false },
+			weights: sgOpts.weights,
+			cache: 'Q8_0',
+			features: { subgroups: true, f16: false },
+		})
+		const noSgFwd = new GraphicsForward(noSgOpen.device, {
+			context: { ...noSgOpts.context, strict: false },
+			weights: noSgOpts.weights,
+			cache: 'Q8_0',
+			features: { subgroups: false, f16: false },
+		})
+		onTestFinished(async () => {
+			await Promise.all([strictFwd.destroy(), sgFwd.destroy(), noSgFwd.destroy()])
+			strictOpen.device.destroy()
+			sgOpen.device.destroy()
+			noSgOpen.device.destroy()
+		})
+		await Promise.all([strictFwd.warmup(), sgFwd.warmup(), noSgFwd.warmup()])
+
+		for (const seq of [prefill20, prefill40]) {
+			const ref = await strictFwd.predict({ sequence: seq, past: 0, check: stageNothing })
+			const sgOut = await sgFwd.predict({ sequence: seq, past: 0, check: stageNothing })
+			const noSgOut = await noSgFwd.predict({ sequence: seq, past: 0, check: stageNothing })
+			const cmp = compareVectors(sgOut, ref)
+			expect(cmp.cosine).toBeGreaterThan(0.9999)
+			expect(cmp.maxDiff).toBeLessThan(5e-2)
+			expect(matchesBits(sgOut, noSgOut)).toBe(true)
+		}
+
+		for (const count of [1, 4, 8]) {
+			const ext = Array.from({ length: count }, (_unused, index) => 50 + index)
+			const full = [...prefill40, ...ext]
+			const ref = await strictFwd.predict({
+				sequence: full,
+				past: prefill40.length,
+				check: stageNothing,
+			})
+			const sgOut = await sgFwd.predict({
+				sequence: full,
+				past: prefill40.length,
+				check: stageNothing,
+			})
+			const noSgOut = await noSgFwd.predict({
+				sequence: full,
+				past: prefill40.length,
+				check: stageNothing,
+			})
+			const cmp = compareVectors(sgOut, ref)
+			expect(cmp.cosine).toBeGreaterThan(0.9999)
+			expect(cmp.maxDiff).toBeLessThan(5e-2)
+			expect(matchesBits(sgOut, noSgOut)).toBe(true)
+		}
+	})
+
+	it('matches single-sequence reference across multi-slot Q8_0 batch spans (uSameSlot == 0u fallback)', async () => {
+		const base = buildQ8Head64TestBase()
+		const limit = 64
+		const batchOpts = await createBackboneOptions(base, limit)
+		const refOpts = await createBackboneOptions(base, limit)
+		await Promise.all([batchOpts.executor.destroy(), refOpts.executor.destroy()])
+		const [batchOpen, refOpen] = await Promise.all([openPassDevice(), openPassDevice()])
+		const batchFwd = new GraphicsForward(batchOpen.device, {
+			context: { ...batchOpts.context, strict: false },
+			weights: batchOpts.weights,
+			cache: 'Q8_0',
+		})
+		const refFwd = new GraphicsForward(refOpen.device, {
+			context: { ...refOpts.context, strict: false },
+			weights: refOpts.weights,
+			cache: 'Q8_0',
+		})
+		onTestFinished(async () => {
+			await Promise.all([batchFwd.destroy(), refFwd.destroy()])
+			batchOpen.device.destroy()
+			refOpen.device.destroy()
+		})
+		await Promise.all([batchFwd.warmup(), refFwd.warmup()])
+
+		const seqA = Array.from({ length: 10 }, (_unused, index) => index + 1)
+		const seqB = Array.from({ length: 12 }, (_unused, index) => 40 + index)
+		const arch = batchOpts.context.architecture
+		const kvRowBytes = computeCacheRowBytes(arch.groups * arch.head, 'Q8_0')
+		const pages: BatchPage[] = [1, 2].map((id) => ({
+			id,
+			format: 'Q8_0',
+			block: limit,
+			stride: kvRowBytes,
+			buffer: new ArrayBuffer(arch.layers * 2 * limit * kvRowBytes),
+		}))
+		const batched = await batchFwd.batch({
+			spans: [seqA, seqB].map((entries, idx) => ({
+				entries,
+				past: 0,
+				positions: entries.map((_, p) => [p, p, p] as const),
+				pages: [requireValue(pages[idx], 'q8 batch page')],
+				readout: true,
+			})),
+			check: stageNothing,
+		})
+		const refA = await refFwd.predict({ sequence: seqA, past: 0, check: stageNothing })
+		const refB = await refFwd.predict({ sequence: seqB, past: 0, check: stageNothing })
+		expect(compareVectors(batched.logits[0] ?? new Float32Array(), refA).maxDiff).toBeLessThan(1e-4)
+		expect(compareVectors(batched.logits[1] ?? new Float32Array(), refB).maxDiff).toBeLessThan(1e-4)
+	})
 })
