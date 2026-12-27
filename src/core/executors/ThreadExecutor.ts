@@ -114,8 +114,9 @@ import { Kernel } from '../kernels/Kernel.js'
  * ring wakes the workers once, each command waiting for the one before it. A full ring of
  * `RING_LIMIT` commands executes and recording continues. A command that fails validation while
  * recording discards the ring, closes recording, and throws, so no recorded command runs. A fault
- * inside a ring latches the executor as a dispatch fault does, and a ring that misses
- * `THREAD_TIMEOUT` throws with the `THREAD` code and `context.progress` and `context.length`.
+ * inside a ring latches the executor as a dispatch fault does, and a ring whose command progress
+ * stalls past `THREAD_TIMEOUT` throws with the `THREAD` code and `context.progress` and
+ * `context.length`.
  *
  * @example
  * ```ts
@@ -996,7 +997,6 @@ export class ThreadExecutor implements ExecutorInterface {
 		Atomics.store(control, arrivedSlot, 0)
 		Atomics.store(control, CONTROL_SLOTS.bounds + size + 1, workerCount)
 		Atomics.store(control, CONTROL_SLOTS.done, 0)
-		const deadline = performance.now() + THREAD_TIMEOUT
 		this.#send(THREAD_OPCODES.ring, workerCount)
 		for (let p = 0; p < planned; p += 1) {
 			const at = p * stride
@@ -1005,7 +1005,7 @@ export class ThreadExecutor implements ExecutorInterface {
 			const shares = plan[at + 2] ?? 0
 			const start = plan[at + 3] ?? 0
 			const end = plan[at + 4] ?? 0
-			this.#settleRing(k, length, spin, deadline, workerCount)
+			this.#settleRing(k, length, spin, workerCount)
 			try {
 				if (end > start) this.#call(opcode, plan, at + 5, start, end)
 			} catch (error) {
@@ -1022,20 +1022,14 @@ export class ThreadExecutor implements ExecutorInterface {
 				}
 			}
 		}
-		this.#settleRing(length, length, spin, deadline, workerCount)
+		this.#settleRing(length, length, spin, workerCount)
 	}
 
 	// Waits for `progress` to reach `target`, turning a worker fault into an aborted, drained, and
 	// latched ring fault; a timeout, already latched and not drained, passes through.
-	#settleRing(
-		target: number,
-		length: number,
-		spin: number,
-		deadline: number,
-		workerCount: number,
-	): void {
+	#settleRing(target: number, length: number, spin: number, workerCount: number): void {
 		try {
-			this.#waitProgress(target, length, spin, deadline)
+			this.#waitProgress(target, length, spin)
 		} catch (error) {
 			if (error === this.#fault) throw error
 			this.#abortRing(error, workerCount)
@@ -1057,22 +1051,27 @@ export class ThreadExecutor implements ExecutorInterface {
 	}
 
 	// Blocks until `progress` equals `target`: spins first, then parks through the host's wait on the
-	// control array. A negative `progress` surfaces the host's worker fault; the deadline aborts the
-	// ring and latches a timeout fault with no drain.
-	#waitProgress(target: number, length: number, spin: number, deadline: number): void {
+	// control array. A negative `progress` surfaces the host's worker fault; the watchdog resets
+	// whenever `progress` advances, and a stall past `THREAD_TIMEOUT` aborts the ring and latches a
+	// timeout fault with no drain.
+	#waitProgress(target: number, length: number, spin: number): void {
 		const control = this.#control
 		const progressSlot = CONTROL_SLOTS.arguments + RING_SLOTS.progress
 		const sleepersSlot = CONTROL_SLOTS.arguments + RING_SLOTS.sleepers
-		if (Atomics.load(control, progressSlot) === target) return
+		const initial = Atomics.load(control, progressSlot)
+		if (initial === target) return
+		const watchdog = { seen: initial, deadline: 0 }
 		const spinStart = performance.now()
 		for (let spins = 0; ; spins += 1) {
 			const seen = Atomics.load(control, progressSlot)
+			if (seen !== watchdog.seen) watchdog.seen = seen
 			if (seen === target || seen < 0) break
 			if (spin === 0 && spins >= 63) break
 			if (spin === 1 && (spins & 255) === 255 && performance.now() - spinStart >= THREAD_SPIN_MS) {
 				break
 			}
 		}
+		watchdog.deadline = performance.now() + THREAD_TIMEOUT
 		for (;;) {
 			const seen = Atomics.load(control, progressSlot)
 			if (seen === target) return
@@ -1083,7 +1082,12 @@ export class ThreadExecutor implements ExecutorInterface {
 					context: { progress: seen, length },
 				})
 			}
-			const remaining = deadline - performance.now()
+			const now = performance.now()
+			if (seen !== watchdog.seen) {
+				watchdog.seen = seen
+				watchdog.deadline = now + THREAD_TIMEOUT
+			}
+			const remaining = watchdog.deadline - now
 			if (remaining <= 0) {
 				Atomics.store(control, CONTROL_SLOTS.arguments + RING_SLOTS.abort, 1)
 				Atomics.store(control, progressSlot, -1)
