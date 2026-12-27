@@ -16664,6 +16664,9 @@ describe('readAdapter', () => {
 			expect(parsed.pairs[0]?.target).toBe('attn_q')
 			expect(parsed.pairs[1]?.target).toBe('ffn_down')
 			expect(parsed.pairs[0]?.down).toBeInstanceOf(Float32Array)
+			expect(parsed.pairs[0]?.down.buffer).toBe(parsed.pairs[0]?.up.buffer)
+			expect(parsed.pairs[0]?.down.buffer).toBe(parsed.pairs[1]?.down.buffer)
+			expect(parsed.pairs[1]?.down.buffer).toBe(parsed.pairs[1]?.up.buffer)
 		},
 	)
 

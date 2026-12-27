@@ -17,6 +17,7 @@ import {
 	updateSHA256,
 } from '../helpers.js'
 import { isPositiveNumber } from '../validators.js'
+import { Adapter } from './Adapter.js'
 
 /**
  * Composes LoRA adapters into one immutable adapter whose effect equals the weighted sum of its
@@ -75,6 +76,7 @@ export class AdapterSum implements AdapterInterface {
 			this.#scale = scale === 0 ? 0 : scale
 			this.#pairs = source.#pairs
 			this.#members = source.#members
+			Object.freeze(this)
 			return
 		}
 		this.#family = AdapterSum.#check(adapters)
@@ -101,6 +103,7 @@ export class AdapterSum implements AdapterInterface {
 		)
 		this.#digest = AdapterSum.#hash(this.#family, this.#base, this.#members)
 		this.#pairs = AdapterSum.#build(active)
+		Object.freeze(this)
 	}
 
 	get digest(): Digest {
@@ -158,6 +161,15 @@ export class AdapterSum implements AdapterInterface {
 		return new AdapterSum(key)
 	}
 
+	// Trusts only unfrozen-free direct Adapter or AdapterSum instances with zero own keys.
+	static #isTrusted(adapter: AdapterInterface): boolean {
+		const prototype: unknown = Object.getPrototypeOf(adapter)
+		return (
+			(prototype === Adapter.prototype || prototype === AdapterSum.prototype) &&
+			Reflect.ownKeys(adapter).length === 0
+		)
+	}
+
 	// Validates every adapter, the zero-scale ones too, and returns the family they share.
 	static #check(adapters: readonly AdapterInterface[]): ArchitectureFamily {
 		const family = isArray(adapters) ? adapters[0]?.family : undefined
@@ -173,14 +185,16 @@ export class AdapterSum implements AdapterInterface {
 			if (!isObject(adapter)) {
 				throw new InferError('Each composed adapter must be an object.', { code: 'ARGUMENT' })
 			}
-			checkAdapterOptions({
-				digest: adapter.digest,
-				family: adapter.family,
-				alpha: adapter.alpha,
-				pairs: adapter.pairs,
-				scale: adapter.scale,
-				...pickDefined({ base: adapter.base, members: adapter.members }),
-			})
+			if (!AdapterSum.#isTrusted(adapter)) {
+				checkAdapterOptions({
+					digest: adapter.digest,
+					family: adapter.family,
+					alpha: adapter.alpha,
+					pairs: adapter.pairs,
+					scale: adapter.scale,
+					...pickDefined({ base: adapter.base, members: adapter.members }),
+				})
+			}
 			if (!isFiniteNumber(adapter.scale) || adapter.scale < 0) {
 				throw new InferError(
 					`Composing adapters requires non-negative finite scales; received ${renderNumber(adapter.scale)}.`,
@@ -265,9 +279,16 @@ export class AdapterSum implements AdapterInterface {
 	// Groups the members' pairs by target and orders the summed pairs by layer, then target.
 	static #build(active: readonly AdapterInterface[]): readonly AdapterPair[] {
 		const groups = Map.groupBy(
-			active.flatMap(({ scale, pairs }) =>
-				pairs.map((pair): readonly [pair: AdapterPair, scale: number] => [pair, scale]),
-			),
+			active.flatMap((adapter) => {
+				const trusted = AdapterSum.#isTrusted(adapter)
+				return adapter.pairs.map(
+					(pair): readonly [pair: AdapterPair, scale: number, trusted: boolean] => [
+						pair,
+						adapter.scale,
+						trusted,
+					],
+				)
+			}),
 			([pair]) => pair.name,
 		)
 		return Object.freeze(
@@ -280,7 +301,9 @@ export class AdapterSum implements AdapterInterface {
 	}
 
 	// Builds one target's pair, whose weights read through to the members.
-	static #merge(group: ReadonlyArray<readonly [pair: AdapterPair, scale: number]>): AdapterPair {
+	static #merge(
+		group: ReadonlyArray<readonly [pair: AdapterPair, scale: number, trusted: boolean]>,
+	): AdapterPair {
 		const [first] = group
 		if (first === undefined) {
 			throw new InferError('A composed adapter pair needs a member.', { code: 'ARGUMENT' })
@@ -308,7 +331,7 @@ export class AdapterSum implements AdapterInterface {
 				},
 			})
 		}
-		for (const [member, weight] of group) {
+		for (const [member, weight, trusted] of group) {
 			const multiplier = AdapterSum.#multiply(member, weight)
 			if (!isFiniteNumber(multiplier)) {
 				throw new InferError(
@@ -316,7 +339,10 @@ export class AdapterSum implements AdapterInterface {
 					{ code: 'ARGUMENT', context: { name, multiplier } },
 				)
 			}
-			if (!member.up.every((value) => Number.isFinite(Math.fround(multiplier * value)))) {
+			if (
+				(!trusted || Math.abs(multiplier) > 1) &&
+				!member.up.every((value) => Number.isFinite(Math.fround(multiplier * value)))
+			) {
 				throw new InferError(
 					`Composed adapter pair ${quoteFaultText(name)} produced a non-finite weight.`,
 					{ code: 'ARGUMENT', context: { name } },
@@ -344,7 +370,7 @@ export class AdapterSum implements AdapterInterface {
 
 	// Stacks the members' `[rank, columns]` weights one after another.
 	static #down(
-		group: ReadonlyArray<readonly [pair: AdapterPair, scale: number]>,
+		group: ReadonlyArray<readonly [pair: AdapterPair, scale: number, trusted: boolean]>,
 		rank: number,
 	): Float32Array {
 		const columns = group[0]?.[0].columns ?? 0
@@ -359,7 +385,7 @@ export class AdapterSum implements AdapterInterface {
 
 	// Interleaves the members' scaled `[rows, rank]` weights along each row.
 	static #up(
-		group: ReadonlyArray<readonly [pair: AdapterPair, scale: number]>,
+		group: ReadonlyArray<readonly [pair: AdapterPair, scale: number, trusted: boolean]>,
 		rank: number,
 	): Float32Array {
 		const rows = group[0]?.[0].rows ?? 0

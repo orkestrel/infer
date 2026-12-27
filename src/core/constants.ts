@@ -3621,8 +3621,10 @@ export const BINDING_BUDGET = 2 ** 28
 export const ADAPTER_BUDGET = 160 * 2 ** 20
 
 /**
- * Holds the highest combined rank of the active adapters in one composition, each adapter counting
- * the highest rank among its pairs.
+ * Holds the highest pair rank accepted for a registered adapter in `AdapterManager`, a direct
+ * `InferProvider.adapt` call, and the combined rank of the active adapters in one composition,
+ * each adapter counting the highest rank among its pairs; `Backbone.adapt` and `GraphicsForward`
+ * remain uncapped mechanism.
  *
  * @example
  * ```ts

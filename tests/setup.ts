@@ -24693,6 +24693,94 @@ export function buildQ8SlotTestBase(
 }
 
 /**
+ * Builds a minimal 4-layer hybrid `qwen35` model (`F32` weights) whose attention layers carry a
+ * 32-aligned head width (`32`) and 64-aligned KV span (`2 * 32 = 64`) for `Q8_0` KV cache tests.
+ *
+ * @returns The generated GGUF model bytes
+ */
+export function buildQ8HybridSlotTestBase(): Uint8Array<ArrayBuffer> {
+	const dimension = 32
+	const width = 64
+	const queries = 4
+	const groups = 2
+	const head = 32
+	const keys = 2
+	const values = 4
+	const state = 16
+	const rows = 264
+	const inner = values * state
+	const channels = (2 * keys + values) * state
+	const records = buildHybridTensors(
+		4,
+		{ 'output_norm.weight': [dimension], 'token_embd.weight': [dimension, rows] },
+		{
+			'attn_norm.weight': [dimension],
+			'attn_qkv.weight': [dimension, channels],
+			'attn_gate.weight': [dimension, inner],
+			'ssm_beta.weight': [dimension, values],
+			'ssm_alpha.weight': [dimension, values],
+			'ssm_dt.bias': [values],
+			ssm_a: [values],
+			'ssm_conv1d.weight': [4, channels],
+			'ssm_norm.weight': [state],
+			'ssm_out.weight': [inner, dimension],
+			'post_attention_norm.weight': [dimension],
+			'ffn_gate.weight': [dimension, width],
+			'ffn_up.weight': [dimension, width],
+			'ffn_down.weight': [width, dimension],
+		},
+		{
+			'attn_norm.weight': [dimension],
+			'attn_q.weight': [dimension, 2 * queries * head],
+			'attn_k.weight': [dimension, groups * head],
+			'attn_v.weight': [dimension, groups * head],
+			'attn_q_norm.weight': [head],
+			'attn_k_norm.weight': [head],
+			'attn_output.weight': [queries * head, dimension],
+			'post_attention_norm.weight': [dimension],
+			'ffn_gate.weight': [dimension, width],
+			'ffn_up.weight': [dimension, width],
+			'ffn_down.weight': [width, dimension],
+		},
+		'F32',
+	)
+	const random = seededRandom(17)
+	const data = joinBytes(
+		records.map((record, index) => {
+			const suffix = record.name.replace(/^blk\.\d+\./u, '')
+			const draw = requireValue(TINY_HYBRID_DRAWS[suffix], `a draw for ${suffix}`)
+			const drawn = drawHybridValues(random, computeElements(record.dimensions), draw)
+			const scaled =
+				suffix === 'attn_qkv.weight'
+					? drawn.map((value, at) => {
+							const line = Math.floor(at / dimension) - 2 * keys * state
+							return line >= 0 && Math.floor(line / state) % 2 === 0
+								? value * TINY_HYBRID_FAINT
+								: value
+						})
+					: drawn
+			const bytes = new Uint8Array(scaled.buffer)
+			const next = records[index + 1]
+			const end = next === undefined ? bytes.length : next.offset - record.offset
+			return joinBytes([bytes, new Uint8Array(end - bytes.length)])
+		}),
+	)
+	return buildGGUF(
+		buildHybridMetadata([
+			['qwen35.attention.head_count', { encoding: 'uint32', value: queries }],
+			['qwen35.attention.head_count_kv', { encoding: 'uint32', value: groups }],
+			['qwen35.attention.key_length', { encoding: 'uint32', value: head }],
+			['qwen35.attention.value_length', { encoding: 'uint32', value: head }],
+			['qwen35.ssm.state_size', { encoding: 'uint32', value: state }],
+			['qwen35.ssm.inner_size', { encoding: 'uint32', value: inner }],
+			['qwen35.rope.freq_base', { encoding: 'float32', value: 10_000_000 }],
+		]),
+		records,
+		data,
+	)
+}
+
+/**
  * Creates an in-memory mock `GPUDevice` with byte-backed buffers, copy tracking, compiled shader
  * label recording, and bind-group entry inspection for CPU-only WebGPU unit tests.
  *

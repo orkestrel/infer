@@ -115,6 +115,32 @@ describe('Adapter', () => {
 		expect(adapter.pairs[0]?.down).toStrictEqual(pair.down)
 	})
 
+	it('packs multiple BF16-exact pairs independently while retaining a mixed non-BF16 tensor by reference', () => {
+		const first = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 3)
+		const second = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_k', 2, 4, 5)
+		const firstDown = first.down.slice()
+		const firstUp = first.up.slice()
+		const secondDown = second.down.slice()
+		const mixedUp = second.up.slice()
+		mixedUp[mixedUp.length - 1] = 0.1
+		const adapter = new Adapter({
+			digest: DIGEST,
+			family: 'llama',
+			alpha: 4,
+			pairs: [
+				{ ...first, down: firstDown, up: firstUp },
+				{ ...second, down: secondDown, up: mixedUp },
+			],
+		})
+		firstDown.fill(9)
+		firstUp.fill(9)
+		secondDown.fill(9)
+		expect(adapter.pairs[0]?.down).toStrictEqual(first.down)
+		expect(adapter.pairs[0]?.up).toStrictEqual(first.up)
+		expect(adapter.pairs[1]?.down).toStrictEqual(second.down)
+		expect(adapter.pairs[1]?.up).toBe(mixedUp)
+	})
+
 	it('refuses invalid constructor options with ARGUMENT', () => {
 		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q')
 		expect(
@@ -419,5 +445,36 @@ describe('Adapter', () => {
 		expect(captureError(() => buildAdapterSum([expertAdapter]))).toMatchObject({
 			code: 'UNSUPPORTED',
 		})
+	})
+
+	it('freezes instances, detaches non-BF16 subarrays, and avoids redundant pair reads', () => {
+		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q')
+		const backing = new Float32Array(pair.down.length + 16).fill(1.2345678)
+		const sub = backing.subarray(4, 4 + pair.down.length)
+		const reads = { down: 0, up: 0 }
+		const adapter = new Adapter({
+			digest: DIGEST,
+			family: 'llama',
+			alpha: 4,
+			base: BASE,
+			pairs: [
+				{
+					...pair,
+					get down() {
+						reads.down += 1
+						return sub
+					},
+					get up() {
+						reads.up += 1
+						return pair.up
+					},
+				},
+			],
+		})
+		expect(Object.isFrozen(adapter)).toBe(true)
+		expect(Object.isFrozen(adapter.scaled(0.5))).toBe(true)
+		expect(adapter.pairs[0]?.down.buffer.byteLength).toBe(sub.byteLength)
+		expect(reads.down).toBe(2)
+		expect(reads.up).toBe(2)
 	})
 })

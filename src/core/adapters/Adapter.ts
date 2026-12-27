@@ -71,6 +71,7 @@ export class Adapter implements AdapterInterface {
 			this.#scale = scale === 0 ? 0 : scale
 			this.#pairs = options.pairs
 			this.#members = options.members
+			Object.freeze(this)
 			return
 		}
 		const resolved = resolveOptions(
@@ -115,11 +116,12 @@ export class Adapter implements AdapterInterface {
 		this.#alpha = resolved.alpha
 		this.#base = resolved.base
 		this.#scale = scale === 0 ? 0 : scale
-		this.#pairs = Object.freeze(resolved.pairs.map((pair) => Adapter.#hold(pair)))
+		this.#pairs = Object.freeze(Adapter.#holdAll(resolved.pairs))
 		this.#members =
 			resolved.members === undefined
 				? undefined
 				: Object.freeze(resolved.members.map((member) => Object.freeze({ ...member })))
+		Object.freeze(this)
 	}
 
 	get digest(): Digest {
@@ -185,29 +187,71 @@ export class Adapter implements AdapterInterface {
 		return new Adapter(view)
 	}
 
-	// Freezes a pair over its packed weights, widening them on each read.
-	static #hold(pair: AdapterPair): AdapterPair {
-		const { down, up, ...rest } = pair
-		const first = Adapter.#pack(down)
-		const second = Adapter.#pack(up)
-		return Object.freeze({
-			...rest,
-			get down() {
-				return Adapter.#widen(first)
-			},
-			get up() {
-				return Adapter.#widen(second)
-			},
+	// Holds all BF16-exact pairs in one contiguous slab (DirectMap-eligible for typical packs),
+	// retaining any non-BF16 array as given.
+	static #holdAll(pairs: readonly AdapterPair[]): readonly AdapterPair[] {
+		const entries = pairs.map((pair) => {
+			const { down, up, ...rest } = pair
+			return {
+				rest,
+				down,
+				up,
+				fitDown: Adapter.#fitsHalf(down),
+				fitUp: Adapter.#fitsHalf(up),
+			}
 		})
+		const total = entries.reduce(
+			(sum, entry) =>
+				sum + (entry.fitDown ? entry.down.length : 0) + (entry.fitUp ? entry.up.length : 0),
+			0,
+		)
+		const slab = total > 0 ? new Uint16Array(total) : undefined
+		const held: AdapterPair[] = []
+		let cursor = 0
+		for (let index = 0; index < entries.length; index += 1) {
+			const entry = entries[index]
+			if (entry === undefined) continue
+			const first: Uint16Array | Float32Array =
+				slab !== undefined && entry.fitDown
+					? Adapter.#packInto(entry.down, slab, cursor)
+					: entry.down.byteOffset !== 0 || entry.down.byteLength !== entry.down.buffer.byteLength
+						? entry.down.slice()
+						: entry.down
+			if (slab !== undefined && entry.fitDown) cursor += entry.down.length
+			const second: Uint16Array | Float32Array =
+				slab !== undefined && entry.fitUp
+					? Adapter.#packInto(entry.up, slab, cursor)
+					: entry.up.byteOffset !== 0 || entry.up.byteLength !== entry.up.buffer.byteLength
+						? entry.up.slice()
+						: entry.up
+			if (slab !== undefined && entry.fitUp) cursor += entry.up.length
+			held.push(
+				Object.freeze({
+					...entry.rest,
+					get down() {
+						return Adapter.#widen(first)
+					},
+					get up() {
+						return Adapter.#widen(second)
+					},
+				}),
+			)
+		}
+		return held
 	}
 
-	// Keeps the high half of every value where each low half is zero, and the array itself otherwise.
-	static #pack(values: Float32Array): Uint16Array | Float32Array {
+	// Returns true when every value's low 16 bits are zero (exact BF16).
+	static #fitsHalf(values: Float32Array): boolean {
 		const bits = new Uint32Array(values.buffer, values.byteOffset, values.length)
-		if (bits.some((word) => (word & 0xffff) !== 0)) return values
-		const words = new Uint16Array(bits.length)
-		for (let index = 0; index < bits.length; index += 1) words[index] = (bits[index] ?? 0) >>> 16
-		return words
+		return bits.every((word) => (word & 0xffff) === 0)
+	}
+
+	// Copies the high half of every value into `slab` starting at `offset` and returns the subarray view.
+	static #packInto(values: Float32Array, slab: Uint16Array, offset: number): Uint16Array {
+		const bits = new Uint32Array(values.buffer, values.byteOffset, values.length)
+		const view = slab.subarray(offset, offset + bits.length)
+		for (let index = 0; index < bits.length; index += 1) view[index] = (bits[index] ?? 0) >>> 16
+		return view
 	}
 
 	// Rebuilds the single-precision values of packed weights.

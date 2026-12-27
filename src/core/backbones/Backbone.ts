@@ -55,9 +55,11 @@ import type {
 import type { OptionFieldsFor } from '@orkestrel/contract'
 import {
 	defaultOption,
+	isArrayBuffer,
 	isBoolean,
 	isFiniteNumber,
 	isFunction,
+	isNonNegativeInteger,
 	isNumber,
 	isObject,
 	isRecord,
@@ -120,7 +122,7 @@ import {
 import { isExpertPager } from '../validators.js'
 import { KernelForward } from '../forwards/KernelForward.js'
 import { Sampler } from '../samplers/Sampler.js'
-import { isCacheFormat, isSelectForward } from '../validators.js'
+import { isCacheFormat, isPositiveInteger, isSelectForward } from '../validators.js'
 
 /**
  * Embeds token states, predicts next-token logits, and generates token ids with a Llama or a Qwen3.5
@@ -235,6 +237,11 @@ import { isCacheFormat, isSelectForward } from '../validators.js'
  * ```
  */
 export class Backbone implements BackboneInterface {
+	static readonly #packedCache = Symbol.for('@orkestrel/infer:packedCache')
+	static readonly #unpacked = new WeakMap<
+		object,
+		readonly [keys: readonly Float32Array[], values: readonly Float32Array[]]
+	>()
 	readonly #context: ExecutorContext
 	readonly #executor: ExecutorInterface
 	readonly #forward: ForwardInterface
@@ -2061,11 +2068,27 @@ export class Backbone implements BackboneInterface {
 			)
 		}
 		const state = await run.call(this.#forward, { rows })
+		const { architecture } = this.#context
+		const span = architecture.groups * architecture.head
+		const attention = computeMixers(architecture).filter((mixer) => mixer === 'attention').length
+		const stride = computeCacheRowBytes(span, format)
+		const packed = Backbone.#readPackedCache(state)
+		const direct =
+			format !== 'F32' &&
+			packed !== undefined &&
+			packed.layout === 'contiguous' &&
+			packed.format === format &&
+			packed.rows === rows &&
+			packed.layers === attention &&
+			packed.span === span &&
+			packed.stride === stride
 		const pages =
-			state.keys.length === 0
+			attention === 0
 				? []
 				: Array.from({ length: Math.ceil(rows / BATCH_BLOCK) }, (_, page) =>
-						this.#pack(state, page, rows, format),
+						direct
+							? Backbone.#packContiguous(architecture, packed, page, rows)
+							: this.#pack(state, page, rows, format),
 					)
 		const resting = state.delta === undefined ? undefined : encodeDeltaSnapshot(state.delta, delta)
 		return { binding, tokens, format, pages, ...(resting === undefined ? {} : { delta: resting }) }
@@ -2197,8 +2220,26 @@ export class Backbone implements BackboneInterface {
 		const format: CacheFormat = this.#context.strict || exact ? 'F32' : 'Q8_0'
 		const deltaFormat: DeltaSnapshotFormat = this.#context.strict || exact ? 'F32' : 'F16'
 		const rows = state.rows
-		const pages =
-			state.keys.length === 0
+		const { architecture } = this.#context
+		const span = architecture.groups * architecture.head
+		const attention = computeMixers(architecture).filter((mixer) => mixer === 'attention').length
+		const stride = computeCacheRowBytes(span, format)
+		const packed = Backbone.#readPackedCache(state)
+		const direct =
+			format !== 'F32' &&
+			rows > 0 &&
+			packed !== undefined &&
+			packed.layout === 'contiguous' &&
+			packed.format === format &&
+			packed.rows === rows &&
+			packed.layers === attention &&
+			packed.span === span &&
+			packed.stride === stride
+		const pages = direct
+			? Array.from({ length: Math.ceil(rows / BATCH_BLOCK) }, (_, page) =>
+					Backbone.#packContiguous(architecture, packed, page, rows),
+				)
+			: state.keys.length === 0
 				? []
 				: Array.from({ length: Math.ceil(rows / BATCH_BLOCK) }, (_, page) =>
 						this.#pack(state, page, rows, format),
@@ -2219,14 +2260,14 @@ export class Backbone implements BackboneInterface {
 		}
 	}
 
-	// Unpacks a resting packed entry back into a live `CacheState` for `forward.load`.
+	// Unpacks a resting packed entry back into a live `CacheState` for `forward.load`, keeping
+	// packed Q8_0/F16 pages lazy so a matching `GraphicsForward` loads raw bytes with zero F32 spike.
 	#unpackState(entry: {
 		readonly rows: number
 		readonly format: CacheFormat
 		readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
 		readonly delta?: DeltaSnapshot
 	}): CacheState {
-		const [keys, values] = this.#unpackPages(entry.rows, entry.format, entry.pages)
 		const { architecture } = this.#context
 		const [windowSize, matrixSize] = computeDeltaStateSizes(architecture)
 		const count = computeDeltaCount(architecture, architecture.layers)
@@ -2241,7 +2282,214 @@ export class Backbone implements BackboneInterface {
 		if (delta !== undefined && entry.delta !== undefined) {
 			decodeDeltaSnapshot(entry.delta, delta)
 		}
-		return { rows: entry.rows, keys, values, ...(delta === undefined ? {} : { delta }) }
+		return this.#buildCacheState(entry.rows, entry.format, entry.pages, delta)
+	}
+
+	// Validates snapshot page counts and byte lengths eagerly before constructing a lazy state.
+	#validateSnapshotPages(
+		rows: number,
+		format: CacheFormat,
+		pages: ReadonlyArray<Uint8Array<ArrayBuffer>>,
+	): void {
+		const { architecture } = this.#context
+		const count = Math.ceil(rows / BATCH_BLOCK)
+		if (pages.length !== count) {
+			throw new InferError(
+				`A cache snapshot of ${rows} rows holds ${count} pages; this one holds ${pages.length}.`,
+				{ code: 'FORMAT', context: { rows, pages: pages.length } },
+			)
+		}
+		for (let page = 0; page < count; page += 1) {
+			const block = Math.min(BATCH_BLOCK, rows - page * BATCH_BLOCK)
+			const bytes = pages[page]
+			const length = computeCachePageBytes(architecture, block, format)
+			if (bytes === undefined || bytes.byteLength !== length) {
+				throw new InferError(
+					`Page ${page} of a cache snapshot holds ${bytes?.byteLength ?? 0} bytes; its ${block} rows in ${format} hold ${length}.`,
+					{ code: 'FORMAT', context: { page, bytes: bytes?.byteLength ?? 0, length } },
+				)
+			}
+		}
+	}
+
+	// Validates snapshot pages and constructs a lazy packed `CacheState` for non-F32 caches.
+	#buildCacheState(
+		rows: number,
+		format: CacheFormat,
+		pages: ReadonlyArray<Uint8Array<ArrayBuffer>>,
+		delta: DeltaState | undefined,
+	): CacheState {
+		const { architecture } = this.#context
+		const span = architecture.groups * architecture.head
+		const attention = computeMixers(architecture).filter((mixer) => mixer === 'attention').length
+		if (format !== 'F32' && rows > 0 && attention > 0) {
+			this.#validateSnapshotPages(rows, format, pages)
+			return Backbone.#createLazyPackedState(
+				rows,
+				format,
+				attention,
+				span,
+				computeCacheRowBytes(span, format),
+				pages,
+				delta,
+			)
+		}
+		const [keys, values] = this.#unpackPages(rows, format, pages)
+		return { rows, keys, values, ...(delta === undefined ? {} : { delta }) }
+	}
+
+	// Validates the non-enumerable raw packed cache carrier attached by `GraphicsForward.#save`.
+	static #readPackedCache(state: object):
+		| {
+				readonly layout: 'contiguous'
+				readonly format: CacheFormat
+				readonly rows: number
+				readonly layers: number
+				readonly span: number
+				readonly stride: number
+				readonly buffer: ArrayBuffer
+		  }
+		| undefined {
+		const raw: unknown = Reflect.get(state, Backbone.#packedCache)
+		if (!isRecord(raw)) return undefined
+		const { layout, format, rows, layers, span, stride, buffer } = raw
+		if (
+			layout !== 'contiguous' ||
+			!isCacheFormat(format) ||
+			!isNonNegativeInteger(rows) ||
+			!isPositiveInteger(layers) ||
+			!isPositiveInteger(span) ||
+			!isPositiveInteger(stride) ||
+			!isArrayBuffer(buffer) ||
+			buffer.byteLength !== layers * 2 * rows * stride
+		) {
+			return undefined
+		}
+		return { layout, format, rows, layers, span, stride, buffer }
+	}
+
+	// Copies one page of raw packed rows directly from a contiguous cache carrier.
+	static #packContiguous(
+		architecture: Architecture,
+		packed: {
+			readonly format: CacheFormat
+			readonly rows: number
+			readonly layers: number
+			readonly stride: number
+			readonly buffer: ArrayBuffer
+		},
+		page: number,
+		rows: number,
+	): Uint8Array<ArrayBuffer> {
+		const block = Math.min(BATCH_BLOCK, rows - page * BATCH_BLOCK)
+		const target = new Uint8Array(computeCachePageBytes(architecture, block, packed.format))
+		const source = new Uint8Array(packed.buffer)
+		const layerBytes = rows * packed.stride
+		const sliceBytes = block * packed.stride
+		const rowOffset = page * BATCH_BLOCK * packed.stride
+		for (let rank = 0; rank < packed.layers; rank += 1) {
+			const kSrc = rank * 2 * layerBytes + rowOffset
+			const kDst = rank * 2 * sliceBytes
+			target.set(source.subarray(kSrc, kSrc + sliceBytes), kDst)
+			target.set(
+				source.subarray(kSrc + layerBytes, kSrc + layerBytes + sliceBytes),
+				kDst + sliceBytes,
+			)
+		}
+		return target
+	}
+
+	// Creates a `CacheState` backed by packed pages without unpacking to Float32 until read.
+	static #createLazyPackedState(
+		rows: number,
+		format: CacheFormat,
+		layers: number,
+		span: number,
+		stride: number,
+		pages: ReadonlyArray<Uint8Array<ArrayBuffer>>,
+		delta: DeltaState | undefined,
+	): CacheState {
+		const packed = Object.freeze({
+			layout: 'pages' as const,
+			format,
+			rows,
+			layers,
+			span,
+			stride,
+			pages,
+		})
+		return Object.defineProperty(
+			{
+				rows,
+				get keys(): readonly Float32Array[] {
+					return Backbone.#materializePages(this, packed)[0]
+				},
+				get values(): readonly Float32Array[] {
+					return Backbone.#materializePages(this, packed)[1]
+				},
+				...(delta === undefined ? {} : { delta }),
+			},
+			Backbone.#packedCache,
+			{
+				value: packed,
+				enumerable: false,
+				writable: false,
+				configurable: false,
+			},
+		)
+	}
+
+	// Lazily materializes and memoizes Float32 key/value views over packed cache pages.
+	static #materializePages(
+		owner: object,
+		packed: {
+			readonly format: CacheFormat
+			readonly rows: number
+			readonly layers: number
+			readonly span: number
+			readonly stride: number
+			readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
+		},
+	): readonly [keys: readonly Float32Array[], values: readonly Float32Array[]] {
+		const cached = Backbone.#unpacked.get(owner)
+		if (cached !== undefined) return cached
+		const keys = Array.from(
+			{ length: packed.layers },
+			() => new Float32Array(packed.rows * packed.span),
+		)
+		const values = Array.from(
+			{ length: packed.layers },
+			() => new Float32Array(packed.rows * packed.span),
+		)
+		for (let page = 0; page < packed.pages.length; page += 1) {
+			const bytes = packed.pages[page]
+			if (bytes === undefined) continue
+			const block = Math.min(BATCH_BLOCK, packed.rows - page * BATCH_BLOCK)
+			const buffer =
+				bytes.byteOffset === 0 && bytes.buffer.byteLength === bytes.byteLength
+					? bytes.buffer
+					: bytes.slice().buffer
+			const source = {
+				id: page,
+				format: packed.format,
+				block,
+				buffer,
+				stride: packed.stride,
+			}
+			for (let rank = 0; rank < packed.layers; rank += 1) {
+				const key = keys[rank]
+				const value = values[rank]
+				if (key === undefined || value === undefined) continue
+				for (let inPage = 0; inPage < block; inPage += 1) {
+					const offset = (page * BATCH_BLOCK + inPage) * packed.span
+					readCacheRow(source, rank, false, inPage, key, offset, packed.span)
+					readCacheRow(source, rank, true, inPage, value, offset, packed.span)
+				}
+			}
+		}
+		const result = [keys, values] as const
+		Backbone.#unpacked.set(owner, result)
+		return result
 	}
 
 	// Builds the canonical Cache Bag key for `(adapter, scale, patch)`, normalizing `scale === 0`.
@@ -2332,7 +2580,8 @@ export class Backbone implements BackboneInterface {
 			liveKey === undefined ||
 			cached.length === 0 ||
 			(this.#bindings <= 1 && this.#slots <= 1) ||
-			this.#forward.save === undefined
+			this.#forward.save === undefined ||
+			!this.#fitsBudget(countSequenceRows(cached), false)
 		) {
 			return
 		}
@@ -2392,7 +2641,11 @@ export class Backbone implements BackboneInterface {
 				{ code: 'UNSUPPORTED' },
 			)
 		}
-		const [keys, values] = this.#unpack(snapshot)
+		const span = architecture.groups * architecture.head
+		const attention = computeMixers(architecture).filter((mixer) => mixer === 'attention').length
+		const lazy = snapshot.format !== 'F32' && rows > 0 && attention > 0
+		const eagerly = lazy ? undefined : this.#unpack(snapshot)
+		if (lazy) this.#validateSnapshotPages(rows, snapshot.format, snapshot.pages)
 		if (this.#hybrid && (snapshot.delta === undefined || snapshot.delta.past !== rows)) {
 			throw new InferError(
 				`A cache snapshot for a base with delta blocks carries a delta state at its ${rows} rows.`,
@@ -2412,13 +2665,24 @@ export class Backbone implements BackboneInterface {
 		if (delta !== undefined && snapshot.delta !== undefined) {
 			decodeDeltaSnapshot(snapshot.delta, delta)
 		}
+		const state: CacheState =
+			eagerly !== undefined
+				? { rows, keys: eagerly[0], values: eagerly[1], ...(delta === undefined ? {} : { delta }) }
+				: Backbone.#createLazyPackedState(
+						rows,
+						snapshot.format,
+						attention,
+						span,
+						computeCacheRowBytes(span, snapshot.format),
+						snapshot.pages,
+						delta,
+					)
 		this.#cached = []
 		this.#settled = []
 		this.#state = undefined
 		this.#checkpoint = undefined
 		this.#key = undefined
 		this.#loaded = false
-		const state: CacheState = { rows, keys, values, ...(delta === undefined ? {} : { delta }) }
 		await run.call(this.#forward, { state })
 		this.#cached = Array.from(snapshot.tokens)
 		this.#settled = Array.from(snapshot.tokens)
@@ -2506,7 +2770,9 @@ export class Backbone implements BackboneInterface {
 		}
 		const liveCached = this.#cached
 		const savedLive =
-			liveCached.length > 0 && this.#forward.save !== undefined
+			liveCached.length > 0 &&
+			this.#forward.save !== undefined &&
+			this.#fitsBudget(countSequenceRows(liveCached), false)
 				? await this.#forward.save({ rows: countSequenceRows(liveCached) })
 				: undefined
 		this.#check(signal, 'The adapter switch')
@@ -2598,7 +2864,9 @@ export class Backbone implements BackboneInterface {
 		}
 		const liveCached = this.#cached
 		const savedLive =
-			liveCached.length > 0 && this.#forward.save !== undefined
+			liveCached.length > 0 &&
+			this.#forward.save !== undefined &&
+			this.#fitsBudget(countSequenceRows(liveCached), false)
 				? await this.#forward.save({ rows: countSequenceRows(liveCached) })
 				: undefined
 		this.#check(signal, 'The section patch switch')
@@ -2953,6 +3221,7 @@ export class Backbone implements BackboneInterface {
 			if (metered) this.#rate(prefix.length - past, begun)
 			this.#cached = prefix
 		}
+		if (!this.#fitsBudget(prefix.length, true)) return
 		this.#keep(prefix, await run.call(this.#forward, { rows: prefix.length }))
 	}
 
@@ -2986,24 +3255,32 @@ export class Backbone implements BackboneInterface {
 		this.#cached = [...held.slice(0, keep), ...held.slice(keep + discard)]
 	}
 
+	// Reports whether `rows` of attention cache fit within `#budget` before calling `forward.save`.
+	#fitsBudget(rows: number, exact: boolean): boolean {
+		if (rows === 0) return true
+		const format: CacheFormat = this.#context.strict || exact ? 'F32' : 'Q8_0'
+		return computeCachePageBytes(this.#context.architecture, rows, format) <= this.#budget
+	}
+
 	// Moves the slot a key names into the forward's cache before a forward runs on it. With one slot,
 	// the key takes the forward's slot, rows and all. With more, it parks the forward's slot when a key
 	// names it and its list holds rows, first dropping the parked slot used least recently when every
 	// slot would be held, then loads the key's parked copy, or leaves the list empty for the key.
 	async #select(key: string | undefined): Promise<void> {
 		if (key === undefined || key === this.#key) return
-		if (this.#slots === 1 && this.#bindings === 1) {
+		const target = this.#parked.get(key)
+		if (this.#slots === 1 && target === undefined) {
 			this.#key = key
 			return
 		}
 		const live = this.#key
 		const cached = this.#cached
-		const target = this.#parked.get(key)
 		const others = Array.from(this.#parked).filter(([held]) => held !== key)
 		const parks = this.#slots > 1 && live !== undefined && cached.length > 0
-		const saved = parks
-			? await this.#forward.save?.({ rows: countSequenceRows(cached) })
-			: undefined
+		const saved =
+			parks && this.#fitsBudget(countSequenceRows(cached), false)
+				? await this.#forward.save?.({ rows: countSequenceRows(cached) })
+				: undefined
 		const packed = this.#packOptionalState(cached, saved)
 		const keepLive = packed !== undefined && packed.bytes <= this.#budget ? packed : undefined
 		const oldest =

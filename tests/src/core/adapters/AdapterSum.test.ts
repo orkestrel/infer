@@ -250,4 +250,57 @@ describe('AdapterSum', () => {
 		const empty = new AdapterSum([adapter.scaled(0)])
 		expect([empty.pairs, empty.members, empty.base]).toStrictEqual([[], [], undefined])
 	})
+
+	it('skips redundant member widening on trusted Adapters with multiplier <= 1 while still catching overflow', () => {
+		const pairA = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 2, 7)
+		const pairB = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 2, 13)
+		const adapterA = new Adapter({ digest: DIGEST_A, family: 'llama', alpha: 2, pairs: [pairA] })
+		const adapterB = new Adapter({ digest: DIGEST_B, family: 'llama', alpha: 2, pairs: [pairB] })
+		const sum = new AdapterSum([adapterA, adapterB])
+		expect(sum.pairs[0]?.rank).toBe(4)
+		expect(sum.pairs[0]?.down).toStrictEqual(Float32Array.from([...pairA.down, ...pairB.down]))
+		const huge = new Adapter({
+			digest: DIGEST_C,
+			family: 'llama',
+			alpha: 2,
+			pairs: [{ ...pairB, up: new Float32Array(pairB.up.length).fill(3e38) }],
+		})
+		expect(captureError(() => new AdapterSum([adapterA, huge.scaled(2)]))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+
+	it('freezes sum instances and refuses prototype-spoofed Adapter records', () => {
+		const pairA = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 7)
+		const pairB = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 11)
+		const adapterA = new Adapter({
+			digest: DIGEST_A,
+			family: 'llama',
+			alpha: 4,
+			pairs: [pairA],
+		})
+		const adapterB = new Adapter({
+			digest: DIGEST_B,
+			family: 'llama',
+			alpha: 4,
+			pairs: [pairB],
+		})
+		const sum = new AdapterSum([adapterA, adapterB])
+		expect(Object.isFrozen(adapterA)).toBe(true)
+		expect(Object.isFrozen(sum)).toBe(true)
+		expect(Object.isFrozen(sum.scaled(0.5))).toBe(true)
+		const spoof: unknown = Object.create(Adapter.prototype, {
+			digest: { value: DIGEST_C },
+			family: { value: 'llama' },
+			alpha: { value: 4 },
+			base: { value: undefined },
+			scale: { value: 1 },
+			pairs: { value: [null] },
+			members: { value: undefined },
+			scaled: { value: () => adapterA },
+		})
+		expect(captureError(() => Reflect.construct(AdapterSum, [[spoof]]))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
 })

@@ -82,6 +82,7 @@ import {
 	buildHybridMetadata,
 	buildHybridTensors,
 	buildMoEBase,
+	buildQ8HybridSlotTestBase,
 	buildQ8SlotTestBase,
 	buildSectionEntry,
 	buildTinyBase,
@@ -1971,10 +1972,10 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		})
 		const record = recordDevice(device)
 
-		// Attach adapter A: creates and writes buffer 2 once.
+		// Attach adapter A: creates buffer 2 once and streams each pair's down and up matrices.
 		await forward.adapt({ adapter: adapterA })
 		expect(record.buffers.count).toBe(1)
-		expect(record.writes.count).toBe(1)
+		expect(record.writes.count).toBe(2 * adapterA.pairs.length)
 		const firstAdapterBuffer = requireValue(record.buffers.calls[0]?.[0], 'first adapter buffer')
 
 		// Rescale matching digest: zero buffer allocations and zero queue writes.
@@ -7741,4 +7742,221 @@ describe('PortForward', { timeout: 120_000 }, () => {
 			expect(cmp.maxDiff).toBeLessThan(1e-3)
 		}
 	})
+
+	it.for(['Q8_0', 'F16'] as const)(
+		'matches sequential select(1) bit-for-bit on unrolled advance(4) with %s cache in one submission',
+		async (cache) => {
+			const base = buildQ8SlotTestBase('normal')
+			const prompt = [1, 2, 3, 4, 5]
+			const seqStart = [...prompt, 6]
+
+			const advOpts = await createBackboneOptions(base, 32)
+			await advOpts.executor.destroy()
+			const advOpened = await openPassDevice()
+			const advForward = new GraphicsForward(advOpened.device, {
+				context: { ...advOpts.context, strict: false },
+				weights: advOpts.weights,
+				cache,
+			})
+			onTestFinished(async () => {
+				await advForward.destroy()
+				advOpened.device.destroy()
+			})
+			await advForward.warmup()
+			await advForward.predict({ sequence: prompt, past: 0, check: stageNothing })
+			const rec = recordDevice(advOpened.device)
+			const advResult = await advForward.advance({
+				sequence: seqStart,
+				past: prompt.length,
+				count: 4,
+				check: stageNothing,
+			})
+			const advSubmits = rec.submits.count
+			const advTail = await advForward.select({
+				sequence: [...seqStart, ...advResult.ids],
+				past: seqStart.length + advResult.ids.length - 1,
+				limit: 1,
+				check: stageNothing,
+			})
+			await advForward.destroy()
+			advOpened.device.destroy()
+
+			const refOpts = await createBackboneOptions(base, 32)
+			await refOpts.executor.destroy()
+			const refOpened = await openPassDevice()
+			const refForward = new GraphicsForward(refOpened.device, {
+				context: { ...refOpts.context, strict: false },
+				weights: refOpts.weights,
+				cache,
+			})
+			onTestFinished(async () => {
+				await refForward.destroy()
+				refOpened.device.destroy()
+			})
+			await refForward.warmup()
+			await refForward.predict({ sequence: prompt, past: 0, check: stageNothing })
+			const running = [...seqStart]
+			const refIds: number[] = []
+			const refLogits: number[] = []
+			for (let step = 0; step < 4; step += 1) {
+				const sel = await refForward.select({
+					sequence: running,
+					past: running.length - 1,
+					limit: 1,
+					check: stageNothing,
+				})
+				const id = sel.ids[0] ?? 0
+				refIds.push(id)
+				refLogits.push(sel.logits[0] ?? 0)
+				running.push(id)
+			}
+			const refTail = await refForward.select({
+				sequence: running,
+				past: running.length - 1,
+				limit: 1,
+				check: stageNothing,
+			})
+
+			expect(advSubmits).toBe(1)
+			expect(Array.from(advResult.ids)).toStrictEqual(refIds)
+			expect(Array.from(advResult.logits)).toStrictEqual(refLogits)
+			expect(advTail.ids[0]).toBe(refTail.ids[0])
+			expect(advTail.logits[0]).toBe(refTail.logits[0])
+		},
+	)
+
+	it('preserves exact Q8_0 continuation logits across Backbone Cache Bag park and restore', async () => {
+		const base = buildQ8SlotTestBase('normal')
+		const opts = await createBackboneOptions(base, 32)
+		const arch = opts.context.architecture
+		const adapterA = new Adapter({
+			digest: 'a'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: opts.digest,
+			pairs: [buildAdapterPair(arch, 0, 'attn_q', 2, 4, 7)],
+		})
+		const adapterB = new Adapter({
+			digest: 'b'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: opts.digest,
+			pairs: [buildAdapterPair(arch, 0, 'attn_q', 2, 4, 13)],
+		})
+		const opened = await openPassDevice()
+		const forward = new GraphicsForward(opened.device, {
+			context: { ...opts.context, strict: false },
+			weights: opts.weights,
+			cache: 'Q8_0',
+			adapters: 2,
+		})
+		const backbone = new Backbone({
+			...opts,
+			forward,
+			bindings: 2,
+			slots: 2,
+		})
+		onTestFinished(async () => {
+			await backbone.destroy()
+			opened.device.destroy()
+		})
+		await forward.warmup()
+		await backbone.adapt(adapterA)
+		const prompt = [1, 2, 3, 4, 5, 6]
+		await backbone.predict(prompt)
+		await backbone.predict([...prompt, 7])
+		const unparked = await backbone.predict([...prompt, 7, 8])
+
+		// Switch away to clear active live slot, rebuild up to `[...prompt, 7]`, park through adapter switch,
+		// switch back (restoring raw Q8_0 KV), and continue `[...prompt, 7, 8]`.
+		await backbone.adapt(adapterB)
+		await backbone.predict([9, 10, 11])
+		await backbone.adapt(adapterA)
+		await backbone.predict(prompt)
+		await backbone.predict([...prompt, 7])
+		await backbone.adapt(adapterB)
+		await backbone.predict([9, 10, 11, 12])
+		await backbone.adapt(adapterA)
+		const restored = await backbone.predict([...prompt, 7, 8])
+
+		expect(compareVectors(restored, unparked).maxDiff).toBe(0)
+	})
+
+	it.for([
+		{ name: 'advance(8) on Q8_0', hybrid: false, limit: 32, promptLen: 5, count: 8 },
+		{ name: 'advance ending at limit on Q8_0', hybrid: false, limit: 16, promptLen: 8, count: 8 },
+		{
+			name: 'hybrid delta advance(4) on Q8_0',
+			hybrid: true,
+			limit: TINY_HYBRID_LIMIT,
+			promptLen: 5,
+			count: 4,
+		},
+	] as const)(
+		'matches sequential select(1) bit-for-bit on $name in one submission',
+		async ({ hybrid, limit, promptLen, count }) => {
+			const base = hybrid ? buildQ8HybridSlotTestBase() : buildQ8SlotTestBase('normal')
+			const prompt = Array.from({ length: promptLen }, (_unused, index) => index + 1)
+			const seqStart = [...prompt, promptLen + 1]
+
+			const advOpts = await createBackboneOptions(base, limit)
+			await advOpts.executor.destroy()
+			const advOpened = await openPassDevice()
+			const advForward = new GraphicsForward(advOpened.device, {
+				context: { ...advOpts.context, strict: false },
+				weights: advOpts.weights,
+				cache: 'Q8_0',
+			})
+			onTestFinished(async () => {
+				await advForward.destroy()
+				advOpened.device.destroy()
+			})
+			await advForward.warmup()
+			await advForward.predict({ sequence: prompt, past: 0, check: stageNothing })
+			const rec = recordDevice(advOpened.device)
+			const advResult = await advForward.advance({
+				sequence: seqStart,
+				past: prompt.length,
+				count,
+				check: stageNothing,
+			})
+			const advSubmits = rec.submits.count
+			await advForward.destroy()
+			advOpened.device.destroy()
+
+			const refOpts = await createBackboneOptions(base, limit)
+			await refOpts.executor.destroy()
+			const refOpened = await openPassDevice()
+			const refForward = new GraphicsForward(refOpened.device, {
+				context: { ...refOpts.context, strict: false },
+				weights: refOpts.weights,
+				cache: 'Q8_0',
+			})
+			onTestFinished(async () => {
+				await refForward.destroy()
+				refOpened.device.destroy()
+			})
+			await refForward.warmup()
+			await refForward.predict({ sequence: prompt, past: 0, check: stageNothing })
+			const running = [...seqStart]
+			const refIds: number[] = []
+			const refLogits: number[] = []
+			for (let step = 0; step < count; step += 1) {
+				const sel = await refForward.select({
+					sequence: running,
+					past: running.length - 1,
+					limit: 1,
+					check: stageNothing,
+				})
+				const id = sel.ids[0] ?? 0
+				refIds.push(id)
+				refLogits.push(sel.logits[0] ?? 0)
+				running.push(id)
+			}
+
+			expect(advSubmits).toBe(1)
+			expect(Array.from(advResult.ids)).toStrictEqual(refIds)
+			expect(Array.from(advResult.logits)).toStrictEqual(refLogits)
+		},
+	)
 })

@@ -33513,7 +33513,19 @@ export async function readAdapter(
 			left.layer - right.layer ||
 			ADAPTER_TARGETS.indexOf(left.target) - ADAPTER_TARGETS.indexOf(right.target),
 	)
-	const pairs: AdapterPair[] = []
+	const validated: Array<{
+		readonly name: string
+		readonly layer: number
+		readonly target: AdapterTarget
+		readonly columns: number
+		readonly rows: number
+		readonly rank: number
+		readonly experts?: number
+		readonly a: GGUFTensor
+		readonly b: GGUFTensor
+		readonly downCount: number
+		readonly upCount: number
+	}> = []
 	for (const [name, entry] of ordered) {
 		if (entry.a === undefined || entry.b === undefined) {
 			throw new InferError(
@@ -33536,37 +33548,91 @@ export async function readAdapter(
 				{ code: 'FORMAT', context: { name, rankA, rankB, expertsA, expertsB } },
 			)
 		}
-		const startA = header.offset + entry.a.offset
-		const down = widenTensor(
-			bytes.subarray(startA, startA + computeTensorBytes(entry.a)),
-			entry.a.format,
-		)
-		const startB = header.offset + entry.b.offset
-		const up = widenTensor(
-			bytes.subarray(startB, startB + computeTensorBytes(entry.b)),
-			entry.b.format,
-		)
+		const experts = expertsA ?? 1
+		validated.push({
+			name,
+			layer: entry.layer,
+			target: entry.target,
+			columns,
+			rows,
+			rank: rankA,
+			...(expertsA === undefined ? {} : { experts: expertsA }),
+			a: entry.a,
+			b: entry.b,
+			downCount: experts * rankA * columns,
+			upCount: experts * rows * rankA,
+		})
+	}
+	const totalElems = validated.reduce((sum, item) => sum + item.downCount + item.upCount, 0)
+	const slab = new Float32Array(totalElems)
+	const pairs: AdapterPair[] = []
+	let cursor = 0
+	for (let index = 0; index < validated.length; index += 1) {
+		const item = validated[index]
+		if (item === undefined) continue
+		const down = slab.subarray(cursor, cursor + item.downCount)
+		cursor += item.downCount
+		const up = slab.subarray(cursor, cursor + item.upCount)
+		cursor += item.upCount
+		for (const [tensor, target] of [
+			[item.a, down],
+			[item.b, up],
+		] as const) {
+			const start = header.offset + tensor.offset
+			const slice = bytes.subarray(start, start + computeTensorBytes(tensor))
+			if (tensor.format === 'F32') {
+				const view = new DataView(slice.buffer, slice.byteOffset, slice.byteLength)
+				for (let elem = 0; elem < target.length; elem += 1) {
+					target[elem] = view.getFloat32(4 * elem, true)
+				}
+			} else if (tensor.format === 'BF16') {
+				const halves =
+					LITTLE_ENDIAN && slice.byteOffset % 2 === 0
+						? new Uint16Array(slice.buffer, slice.byteOffset, target.length)
+						: Uint16Array.from(
+								{ length: target.length },
+								(_, elem) => (slice[2 * elem] ?? 0) | ((slice[2 * elem + 1] ?? 0) << 8),
+							)
+				const bits = new Uint32Array(target.buffer, target.byteOffset, target.length)
+				for (let elem = 0; elem < target.length; elem += 1) {
+					bits[elem] = (halves[elem] ?? 0) << 16
+				}
+			} else if (tensor.format === 'F16') {
+				const halves =
+					LITTLE_ENDIAN && slice.byteOffset % 2 === 0
+						? new Uint16Array(slice.buffer, slice.byteOffset, target.length)
+						: Uint16Array.from(
+								{ length: target.length },
+								(_, elem) => (slice[2 * elem] ?? 0) | ((slice[2 * elem + 1] ?? 0) << 8),
+							)
+				for (let elem = 0; elem < target.length; elem += 1) {
+					target[elem] = widenHalf(halves[elem] ?? 0)
+				}
+			} else {
+				target.set(widenTensor(slice, tensor.format))
+			}
+		}
 		if (!down.every(Number.isFinite) || !up.every(Number.isFinite)) {
 			throw new InferError(
-				`The adapter pair ${quoteFaultText(name)} holds a non-finite weight value.`,
-				{ code: 'FORMAT', context: { name } },
+				`The adapter pair ${quoteFaultText(item.name)} holds a non-finite weight value.`,
+				{ code: 'FORMAT', context: { name: item.name } },
 			)
 		}
-		const spec = ADAPTER_TARGET_SPECS[entry.target]
+		const spec = ADAPTER_TARGET_SPECS[item.target]
 		pairs.push(
 			Object.freeze({
-				name,
-				layer: entry.layer,
+				name: item.name,
+				layer: item.layer,
 				group: spec.group,
 				slot: spec.slot,
-				target: entry.target,
-				columns,
-				rows,
-				rank: rankA,
+				target: item.target,
+				columns: item.columns,
+				rows: item.rows,
+				rank: item.rank,
 				alpha,
 				down,
 				up,
-				...(expertsA === undefined ? {} : { experts: expertsA }),
+				...(item.experts === undefined ? {} : { experts: item.experts }),
 			}),
 		)
 	}

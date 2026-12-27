@@ -66,6 +66,7 @@ import {
 import { Timeout } from '@orkestrel/timeout'
 import { compileSchemaGrammar } from '../compilers.js'
 import {
+	ADAPTER_RANK_LIMIT,
 	ADAPTER_SUM_LIMIT,
 	INFER_MODEL_PREFIX,
 	INFER_PROVIDER_NAME,
@@ -95,13 +96,14 @@ import {
 	countSequenceRows,
 	encodeImageFiles,
 	findSpecialToken,
+	renderNumber,
 	resolveProviderSampler,
 	sliceTokenPieces,
 } from '../helpers.js'
 import { AdapterManager } from '../adapters/AdapterManager.js'
 import { ChatTemplate } from '../chats/ChatTemplate.js'
 import { ThinkParser } from '../chats/ThinkParser.js'
-import { isThinkOptions } from '../validators.js'
+import { isPositiveInteger, isThinkOptions } from '../validators.js'
 import { AnswerMask } from '../masks/AnswerMask.js'
 import { SchemaMask } from '../masks/SchemaMask.js'
 import { SpanMask } from '../masks/SpanMask.js'
@@ -433,6 +435,26 @@ export class InferProvider implements InferProviderInterface {
 						? undefined
 						: buildAdapterSum(adapter)
 					: adapter
+		if (target !== undefined) {
+			if (!isArray(target.pairs)) {
+				throw new InferError('The adapter must carry an array of pairs.', { code: 'ARGUMENT' })
+			}
+			const rank = target.pairs.reduce((most, pair) => {
+				if (!isRecord(pair) || !isPositiveInteger(pair.rank)) {
+					throw new InferError(
+						'The adapter holds a malformed pair without a positive integer rank.',
+						{ code: 'ARGUMENT' },
+					)
+				}
+				return Math.max(most, pair.rank)
+			}, 0)
+			if (rank > ADAPTER_RANK_LIMIT) {
+				throw new InferError(
+					`The adapter holds a pair of rank ${renderNumber(rank)}; a provider adapter takes a rank of at most ${renderNumber(ADAPTER_RANK_LIMIT)}.`,
+					{ code: 'ARGUMENT', context: { rank, limit: ADAPTER_RANK_LIMIT } },
+				)
+			}
+		}
 		await this.#acquireWriter(options?.signal)
 		try {
 			await this.#backbone.adapt(target, options)

@@ -918,6 +918,16 @@ export function isStackedTarget(value: unknown): value is StackedTarget {
 export function isAdapterPair(value: unknown): value is AdapterPair {
 	return holds(() => {
 		if (
+			!isRecord(value) ||
+			!Object.prototype.propertyIsEnumerable.call(value, 'down') ||
+			!Object.prototype.propertyIsEnumerable.call(value, 'up')
+		) {
+			return false
+		}
+		const { down, up, ...rest } = value
+		if (
+			!isFloat32Array(down) ||
+			!isFloat32Array(up) ||
 			!recordOf(
 				{
 					name: isNonEmptyString,
@@ -929,25 +939,22 @@ export function isAdapterPair(value: unknown): value is AdapterPair {
 					rows: isPositiveInteger,
 					rank: isPositiveInteger,
 					alpha: isPositiveNumber,
-					down: isFloat32Array,
-					up: isFloat32Array,
 					experts: isPositiveInteger,
 				},
 				['experts'],
-			)(value)
+			)(rest)
 		) {
 			return false
 		}
-		const spec = ADAPTER_TARGET_SPECS[value.target]
-		if (isStackedTarget(value.target) !== (value.experts !== undefined)) return false
-		const experts = value.experts ?? 1
-		const { down, up } = value
+		const spec = ADAPTER_TARGET_SPECS[rest.target]
+		if (isStackedTarget(rest.target) !== (rest.experts !== undefined)) return false
+		const experts = rest.experts ?? 1
 		return (
-			value.name === `blk.${value.layer}.${value.target}.weight` &&
-			value.group === spec.group &&
-			value.slot === spec.slot &&
-			down.length === experts * value.rank * value.columns &&
-			up.length === experts * value.rows * value.rank &&
+			rest.name === `blk.${rest.layer}.${rest.target}.weight` &&
+			rest.group === spec.group &&
+			rest.slot === spec.slot &&
+			down.length === experts * rest.rank * rest.columns &&
+			up.length === experts * rest.rows * rest.rank &&
 			down.every(Number.isFinite) &&
 			up.every(Number.isFinite)
 		)

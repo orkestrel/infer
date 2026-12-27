@@ -16,6 +16,7 @@ import {
 	CONVOLUTION_TAPS,
 	FORWARD_CHUNK,
 	GraphicsForward,
+	isCacheState,
 	isInferError,
 	planPasses,
 	readDeviceLimits,
@@ -32,6 +33,7 @@ import {
 	buildTinyHybridBase,
 	createBackboneOptions,
 	createMockGraphicsDevice,
+	createRecordingAdapter,
 	matchesBits,
 	recordUploads,
 	stageNothing,
@@ -2969,5 +2971,165 @@ describe('GraphicsForward', () => {
 			check: stageNothing,
 		})
 		expect(resA.logits).toHaveLength(1)
+	})
+
+	it('streams fused stacked adapter writes in <= UPLOAD_CHUNK pieces while reading each pair once', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		onTestFinished(() => options.executor.destroy())
+		const rank = 2 ** 14
+		const recorded = createRecordingAdapter({
+			digest: '7'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [
+				buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', rank, 4, 3),
+				buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_k', rank, 4, 5),
+				buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_v', rank, 4, 7),
+			],
+		})
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 26,
+			maxStorageBufferBindingSize: 2 ** 26,
+		})
+		const uploads = recordUploads(mock)
+		const limits = readDeviceLimits(mock.limits)
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			uploads.device,
+			{ context: { ...options.context, strict: false }, weights: options.weights },
+		])
+		onTestFinished(() => forward.destroy())
+		await forward.adapt({ adapter: recorded.adapter, scale: 1 })
+		expect(recorded.reads.calls.flat().toSorted()).toStrictEqual([
+			'attn_k.down',
+			'attn_k.up',
+			'attn_q.down',
+			'attn_q.up',
+			'attn_v.down',
+			'attn_v.up',
+		])
+		const totals = uploads.segments.map((segment) =>
+			segment.reduce((total, [, size]) => total + size, 0),
+		)
+		expect(Math.max(...totals)).toBeLessThanOrEqual(UPLOAD_CHUNK)
+		expect(uploads.state.overlaps).toBe(0)
+		const layout = computePassAdapterLayout(recorded.adapter, 16, limits.alignment)
+		const adapterBuf = requireValue(mock.buffers.at(-1), 'the streamed adapter buffer')
+		for (const [index, pair] of recorded.adapter.pairs.entries()) {
+			const off = requireValue(layout.pairs[index], 'pair offset')
+			expect(
+				matchesBits(
+					new Float32Array(adapterBuf.bytes.buffer, off.down, pair.down.length),
+					pair.down,
+				),
+			).toBe(true)
+			expect(
+				matchesBits(new Float32Array(adapterBuf.bytes.buffer, off.up, pair.up.length), pair.up),
+			).toBe(true)
+		}
+		// Stacked sibling `down` copies land immediately after aligned baseLayout.length.
+		const stackBase = Math.ceil(layout.length / limits.alignment) * limits.alignment
+		const qDown = requireValue(recorded.adapter.pairs[0], 'q pair').down
+		const kDown = requireValue(recorded.adapter.pairs[1], 'k pair').down
+		const vDown = requireValue(recorded.adapter.pairs[2], 'v pair').down
+		expect(
+			matchesBits(new Float32Array(adapterBuf.bytes.buffer, stackBase, qDown.length), qDown),
+		).toBe(true)
+		expect(
+			matchesBits(
+				new Float32Array(adapterBuf.bytes.buffer, stackBase + qDown.byteLength, kDown.length),
+				kDown,
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				new Float32Array(
+					adapterBuf.bytes.buffer,
+					stackBase + qDown.byteLength + kDown.byteLength,
+					vDown.length,
+				),
+				vDown,
+			),
+		).toBe(true)
+	})
+
+	it('saves and loads raw Q8_0 cache bytes without materializing Float32 arrays until read', async () => {
+		const options = await createBackboneOptions(buildQ8SlotTestBase('normal'), 16)
+		onTestFinished(() => options.executor.destroy())
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 24,
+			maxStorageBufferBindingSize: 2 ** 24,
+		})
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			mock.device,
+			{ context: { ...options.context, strict: false }, weights: options.weights, cache: 'Q8_0' },
+		])
+		onTestFinished(() => forward.destroy())
+		const rows = 4
+		const span = options.context.architecture.groups * options.context.architecture.head
+		const source: {
+			readonly rows: number
+			readonly keys: readonly Float32Array[]
+			readonly values: readonly Float32Array[]
+		} = {
+			rows,
+			keys: Array.from({ length: options.context.architecture.layers }, (_unused, layer) =>
+				Float32Array.from({ length: rows * span }, (_item, at) => ((layer * 7 + at) % 13) * 0.125),
+			),
+			values: Array.from({ length: options.context.architecture.layers }, (_unused, layer) =>
+				Float32Array.from(
+					{ length: rows * span },
+					(_item, at) => ((layer * 11 + at) % 17) * 0.0625,
+				),
+			),
+		}
+		await forward.load({ state: source })
+		const saved = await forward.save({ rows })
+		expect(Object.keys(saved).toSorted()).toStrictEqual(['keys', 'rows', 'values'])
+		const reads = { count: 0 }
+		const observed = new Proxy(saved, {
+			get(target, prop) {
+				if (prop === 'keys' || prop === 'values') reads.count += 1
+				return Reflect.get(target, prop, target)
+			},
+		})
+		await forward.load({ state: observed })
+		expect(reads.count).toBe(0)
+		expect(isCacheState(observed)).toBe(true)
+		expect(reads.count).toBeGreaterThan(0)
+		const keysFirst = observed.keys
+		const valuesFirst = observed.values
+		expect(observed.keys).toBe(keysFirst)
+		expect(observed.values).toBe(valuesFirst)
+
+		const badCarrier = Object.defineProperty(
+			{
+				rows: rows - 1,
+				keys: saved.keys,
+				values: saved.values,
+			},
+			Symbol.for('@orkestrel/infer:packedCache'),
+			{
+				value: {
+					layout: 'pages',
+					format: 'Q8_0',
+					rows: rows + 1,
+					layers: options.context.architecture.layers,
+					span,
+					stride: Math.ceil(span / 32) * 34,
+					pages: [new Uint8Array(1), new Uint8Array(1)],
+				},
+				enumerable: false,
+			},
+		)
+		const badReads = { count: 0 }
+		const badObserved = new Proxy(badCarrier, {
+			get(target, prop) {
+				if (prop === 'keys' || prop === 'values') badReads.count += 1
+				return Reflect.get(target, prop, target)
+			},
+		})
+		await expect(forward.load({ state: badObserved })).resolves.toBeUndefined()
+		expect(badReads.count).toBeGreaterThan(0)
 	})
 })
