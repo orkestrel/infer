@@ -94,21 +94,26 @@ export function createWebThreadHost(options?: ThreadHostOptions): ThreadHostInte
  * the page is cross-origin isolated, and `KernelForward` over a serial executor and unshared memory
  * otherwise. `options.runtime` forces a rung. A shared `options.context.memory` crosses by
  * reference; an unshared one crosses as a sliced copy of the base's weight bytes, transferred, and
- * the worker allocates its own memory. When `options.address` is absent, the worker imports this
- * module and the core entry beside it, which the module's own address locates. Rejects with the
- * `HOST` code when the page offers no Web Workers or the worker's host refuses, `DEVICE` when
- * adapter or device acquisition fails, `THREAD` when the worker's start times out, crashes, or
+ * the worker allocates its own memory. `options.adapters` (Default: 1) and `options.bindings`
+ * (Default: 1) flow through `ForwardSetup` to configure pooled adapter reuse and worker-side batch
+ * page and delta cache retention across adapter swaps. When `options.address` is absent, the worker
+ * imports this module and the core entry beside it, which the module's own address locates. Rejects
+ * with the `HOST` code when the page offers no Web Workers or the worker's host refuses, `DEVICE`
+ * when adapter or device acquisition fails, `THREAD` when the worker's start times out, crashes, or
  * exports no `createForwardWorker`, `ARGUMENT` when `options.device` is set, and `ABORT` when
  * `signal` aborts.
  *
  * @param options - The context, the base weight layout, the optional adapter and patch, the rung,
- * the thread host options, the worker module's address, and the graphics rung's device request
+ * the thread host options, the adapter and binding cache bounds, the worker module's address, and
+ * the graphics rung's device request
  * @param signal - Aborts the worker's start
  * @returns A `PortForward` that implements the select, batch, and snapshot seams
  *
  * @example
  * ```ts
- * const forward = await createWorkerForward({ context, weights })
+ * import { createWorkerForward } from '@orkestrel/infer/browser'
+ *
+ * const forward = await createWorkerForward({ context, weights, adapters: 2, bindings: 2 })
  * const logits = await forward.predict({ sequence: [1, 2], past: 0, check: () => undefined })
  * await forward.destroy()
  * ```
@@ -165,6 +170,7 @@ export async function createWorkerForward(
 			cache: optionalOption(isCacheFormat),
 			adapters: optionalOption(isNumber),
 			budget: optionalOption(isNumber),
+			bindings: optionalOption(isNumber),
 			features: optionalOption(isRecord),
 			languages: optionalOption(
 				(value): value is NonNullable<WorkerForwardOptions['languages']> =>
@@ -200,6 +206,8 @@ export async function createWorkerForward(
 					checkCount(candidate.adapters, 'A worker forward', 'adapters')
 				if (candidate.budget !== undefined)
 					checkCount(candidate.budget, 'A worker forward', 'budget')
+				if (candidate.bindings !== undefined)
+					checkCount(candidate.bindings, 'A worker forward', 'bindings')
 			},
 			compute: (candidate) => ({
 				timeout: resolveThreadTimeout(candidate.timeout),
@@ -254,6 +262,7 @@ export async function createWorkerForward(
 			cache: resolved.cache,
 			adapters: resolved.adapters,
 			budget: resolved.budget,
+			bindings: resolved.bindings,
 			features: resolved.features,
 			languages: resolved.languages === undefined ? undefined : Array.from(resolved.languages),
 		}),
@@ -403,7 +412,10 @@ export async function createWorkerForward(
 			context,
 			...pickDefined({
 				adapter: resolved.adapter?.digest,
+				members: resolved.adapter?.members?.map((member) => member.digest),
 				patch: resolved.patch?.digest,
+				adapters: resolved.adapters,
+				bindings: resolved.bindings,
 				stop,
 			}),
 			signal: crash.signal,

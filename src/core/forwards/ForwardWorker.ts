@@ -21,6 +21,7 @@ import type {
 	ForwardWorkerInterface,
 	ForwardWorkerOptions,
 	ImageEmbedding,
+	PackedCacheWire,
 	RotaryPosition,
 	RoundCommand,
 	RoundResult,
@@ -48,6 +49,7 @@ import {
 	recordOf,
 	requiredOption,
 	resolveOptionFields,
+	unionOf,
 } from '@orkestrel/contract'
 import { compileKernel } from '../compilers.js'
 import {
@@ -68,7 +70,9 @@ import {
 	computeRoundLayout,
 	computeTopK,
 	countSequenceRows,
+	createLazyPackedCacheState,
 	extractBatchPageRows,
+	readPackedCache,
 	renderNumber,
 	resolveGraphicsDevice,
 	verifyGraphicsStartup,
@@ -81,6 +85,7 @@ import {
 	isForwardRequest,
 	isForwardSetup,
 	isLogitBias,
+	isPackedCacheWire,
 	isSectionOptions,
 	isSelectForward,
 } from '../validators.js'
@@ -139,6 +144,9 @@ export class ForwardWorker implements ForwardWorkerInterface {
 	readonly #images = new Map<Digest, ImageEmbedding>()
 	readonly #pages = new Map<number, BatchPage>()
 	readonly #deltas = new Map<number, DeltaState>()
+	readonly #adapters = new Map<Digest, AdapterInterface>()
+	#adapterLimit = 1
+	#bindingLimit = 1
 	#forward: BatchForwardInterface | undefined
 	#executor: ExecutorInterface | undefined
 	#architecture: Architecture | undefined
@@ -248,6 +256,8 @@ export class ForwardWorker implements ForwardWorkerInterface {
 		this.#stop = setup.stop === undefined ? undefined : new Int32Array(setup.stop)
 		this.#architecture = setup.context.architecture
 		this.#limit = setup.context.limit
+		this.#adapterLimit = Math.max(1, setup.adapters ?? 1)
+		this.#bindingLimit = Math.max(1, setup.bindings ?? 1)
 		if (setup.runtime === 'graphics') return this.#graphics(setup)
 		if (setup.runtime === 'kernel') return this.#kernel(setup)
 		try {
@@ -288,6 +298,7 @@ export class ForwardWorker implements ForwardWorkerInterface {
 		)
 		this.#forward = forward
 		this.#adapter = adapter
+		if (adapter !== undefined) this.#keepAdapter(adapter)
 		this.#progress = 'pass'
 		await forward.warmup()
 	}
@@ -314,6 +325,7 @@ export class ForwardWorker implements ForwardWorkerInterface {
 			...(patch === undefined ? {} : { patch }),
 		})
 		this.#adapter = adapter
+		if (adapter !== undefined) this.#keepAdapter(adapter)
 		this.#progress = 'block'
 	}
 
@@ -485,12 +497,52 @@ export class ForwardWorker implements ForwardWorkerInterface {
 		if (command === 'save') {
 			const { rows } = this.#read(input, recordOf({ rows: isNumber }), command)
 			if (forward.save === undefined) throw this.#unsupported(command)
-			return forward.save({ rows })
+			const state = await forward.save({ rows })
+			const packed = readPackedCache(state)
+			if (
+				packed !== undefined &&
+				packed.format !== 'F32' &&
+				packed.rows > 0 &&
+				packed.rows === state.rows
+			) {
+				const wire: PackedCacheWire =
+					packed.layout === 'contiguous'
+						? {
+								packed: true,
+								layout: 'contiguous',
+								format: packed.format,
+								rows: packed.rows,
+								layers: packed.layers,
+								span: packed.span,
+								stride: packed.stride,
+								buffer: packed.buffer,
+								...(state.delta === undefined ? {} : { delta: state.delta }),
+							}
+						: {
+								packed: true,
+								layout: 'pages',
+								format: packed.format,
+								rows: packed.rows,
+								layers: packed.layers,
+								span: packed.span,
+								stride: packed.stride,
+								pages: packed.pages,
+								...(state.delta === undefined ? {} : { delta: state.delta }),
+							}
+				return wire
+			}
+			return state
 		}
 		if (command === 'load') {
-			const { state } = this.#read(input, recordOf({ state: isCacheState }), command)
+			const { state } = this.#read(
+				input,
+				recordOf({ state: unionOf(isCacheState, isPackedCacheWire) }),
+				command,
+			)
 			if (forward.load === undefined) throw this.#unsupported(command)
-			await forward.load({ state })
+			await forward.load({
+				state: isPackedCacheWire(state) ? createLazyPackedCacheState(state) : state,
+			})
 			return undefined
 		}
 		if (command === 'shift') {
@@ -511,6 +563,15 @@ export class ForwardWorker implements ForwardWorkerInterface {
 			const { digests } = this.#read(input, recordOf({ digests: arrayOf(isString) }), command)
 			// A forward that keeps no inactive adapter holds nothing to drop.
 			await forward.evict?.({ digests })
+			const evicted = new Set(digests)
+			for (const [digest, entry] of Array.from(this.#adapters.entries())) {
+				if (
+					evicted.has(digest) ||
+					(entry.members ?? []).some((member) => evicted.has(member.digest))
+				) {
+					this.#adapters.delete(digest)
+				}
+			}
 			return undefined
 		}
 		if (command === 'section') {
@@ -657,8 +718,19 @@ export class ForwardWorker implements ForwardWorkerInterface {
 		}
 	}
 
+	// Records an adapter as most recently used, evicting oldest inactive entries past `#adapterLimit`.
+	#keepAdapter(adapter: AdapterInterface): void {
+		this.#adapters.delete(adapter.digest)
+		this.#adapters.set(adapter.digest, adapter)
+		while (this.#adapters.size > this.#adapterLimit) {
+			const victim = Array.from(this.#adapters.keys()).find((key) => key !== this.#adapter?.digest)
+			if (victim === undefined) break
+			this.#adapters.delete(victim)
+		}
+	}
+
 	// Applies, rescales, or clears the forward's adapter: a full descriptor binds an adapter, a
-	// digest and a scale rescale the adapter the worker holds, and an empty record clears it.
+	// digest and a scale rebind or rescale a pooled adapter the worker holds, and an empty record clears it.
 	async #adapt(forward: BatchForwardInterface, input: unknown): Promise<void> {
 		if (forward.adapt === undefined) throw this.#unsupported('adapt')
 		if (isRecord(input) && Object.hasOwn(input, 'adapter')) {
@@ -670,9 +742,13 @@ export class ForwardWorker implements ForwardWorkerInterface {
 			)
 			const next = new Adapter(adapter)
 			await forward.adapt({ adapter: next, ...(scale === undefined ? {} : { scale }) })
-			this.#pages.clear()
-			this.#deltas.clear()
-			this.#adapter = scale === undefined || scale === next.scale ? next : next.scaled(scale)
+			if (this.#bindingLimit <= 1) {
+				this.#pages.clear()
+				this.#deltas.clear()
+			}
+			const resolved = scale === undefined || scale === next.scale ? next : next.scaled(scale)
+			this.#adapter = resolved
+			this.#keepAdapter(resolved)
 			return
 		}
 		if (isRecord(input) && Object.hasOwn(input, 'digest')) {
@@ -681,24 +757,34 @@ export class ForwardWorker implements ForwardWorkerInterface {
 				recordOf({ digest: isString, scale: isNumber }),
 				'adapt',
 			)
-			const active = this.#adapter
-			if (active === undefined || active.digest !== digest) {
+			const target = this.#adapters.get(digest)
+			if (target === undefined) {
 				throw new InferError('The forward worker holds no adapter of the digest to rescale.', {
 					code: 'BINDING',
-					context: { digest, ...(active === undefined ? {} : { active: active.digest }) },
+					context: {
+						digest,
+						...(this.#adapter === undefined ? {} : { active: this.#adapter.digest }),
+					},
 				})
 			}
-			await forward.adapt({ adapter: active, scale })
-			this.#pages.clear()
-			this.#deltas.clear()
-			this.#adapter = active.scale === scale ? active : active.scaled(scale)
+			await forward.adapt({ adapter: target, scale })
+			if (this.#bindingLimit <= 1) {
+				this.#pages.clear()
+				this.#deltas.clear()
+			}
+			const resolved = target.scale === scale ? target : target.scaled(scale)
+			this.#adapter = resolved
+			this.#keepAdapter(resolved)
 			return
 		}
 		this.#read(input, recordOf({}), 'adapt')
 		await forward.adapt({})
-		this.#pages.clear()
-		this.#deltas.clear()
+		if (this.#bindingLimit <= 1) {
+			this.#pages.clear()
+			this.#deltas.clear()
+		}
 		this.#adapter = undefined
+		if (this.#adapterLimit <= 1) this.#adapters.clear()
 	}
 
 	// Runs one batch iteration over the page rows and delta slots the worker keeps, packs the rows
@@ -936,6 +1022,7 @@ export class ForwardWorker implements ForwardWorkerInterface {
 		this.#executor = undefined
 		this.#limit = undefined
 		this.#adapter = undefined
+		this.#adapters.clear()
 		this.#pages.clear()
 		this.#deltas.clear()
 		this.#images.clear()

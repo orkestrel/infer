@@ -24,7 +24,8 @@ generates and streams tool calls, `<think>` blocks, and JSON Schema-constrained 
 `F32`/`F16`/`Q8_0` KV and radix prefix caching), and computes teacher-forced `score`, `prefixes`, and
 segmented `BackwardInterface` gradients for `@orkestrel/train`. `@orkestrel/infer` runs on any host
 (`MemorySource`, `HTTPSource`, `SerialExecutor`, `KernelForward`, `KernelBackward`, `Diffuser`,
-worker forwarding through `PortForward` and `ForwardWorker`, WebGPU compute and training through
+worker forwarding through `PortForward` and `ForwardWorker` (with packed `Q8_0`/`F16` `save`/`load`,
+pooled adapter reuse, and binding-aware worker page retention), WebGPU compute and training through
 `GraphicsForward`, `GraphicsBackward`, `GraphicsEncoder`, and `GraphicsDiffuser`, and browser-server
 coordination through `Peer`, `servePeer`, `createPeerHandler`, and `Speculator`),
 `@orkestrel/infer/server` adds `FileSource`, HTTP byte-range serving, and Node worker threads

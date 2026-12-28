@@ -11,11 +11,14 @@ import type { ForwardRuntime, GraphicsForwardInput, ThreadHostOptions } from '@s
  * `true`, and the serial kernel rung runs it over a serial executor and unshared memory otherwise.
  * `runtime` forces a rung; absent, the worker derives it from the host. `host` sizes the thread
  * host of the threaded kernel rung. `address` is the module the worker imports, which must export
- * `createForwardWorker`. Default: `import.meta.url`. `timeout` bounds the worker's start and its
- * destroy, in milliseconds. Default: `THREAD_TIMEOUT`. It holds no `pager`, because an expert pager
- * runs on the calling thread and the worker's forward never calls one, and no `progress`, because a
- * port carries no function, so `createWorkerForward` refuses either key with the `ARGUMENT` code as
- * an unknown option.
+ * `createForwardWorker`. Default: `import.meta.url`. `adapters` (inherited from
+ * `GraphicsForwardInput`) bounds pooled adapter entries kept resident on both sides of the port
+ * (Default: 1). `bindings` bounds worker-side batch page and delta cache slots retained across
+ * adapter swaps (Default: 1). `timeout` bounds the worker's start and its destroy, in milliseconds.
+ * Default: `THREAD_TIMEOUT`. It holds no `pager`, because an expert pager runs on the calling
+ * thread and the worker's forward never calls one, and no `progress`, because a port carries no
+ * function, so `createWorkerForward` refuses either key with the `ARGUMENT` code as an unknown
+ * option.
  *
  * @example
  * ```ts
@@ -32,6 +35,8 @@ export interface WorkerForwardOptions extends Omit<
 	readonly host?: ThreadHostOptions
 	/** Holds the address of the module the worker imports. Default: `import.meta.url`. */
 	readonly address?: string | URL
+	/** Holds the maximum binding cache slots retained across adapter swaps on the worker. Default: 1. */
+	readonly bindings?: number
 	/** Holds the worker startup and destroy timeout in milliseconds. Default: `THREAD_TIMEOUT`. */
 	readonly timeout?: number
 }

@@ -67,15 +67,12 @@ import type {
 import {
 	defaultOption,
 	isArray,
-	isArrayBuffer,
 	isBoolean,
 	isFiniteNumber,
 	isFunction,
-	isNonNegativeInteger,
 	isNumber,
 	isObject,
 	isRecord,
-	isUint8Array,
 	optionalOption,
 	optionFaultToError,
 	requiredOption,
@@ -155,6 +152,7 @@ import {
 	computeRowPasses,
 	computeTopK,
 	countSequenceRows,
+	createLazyPackedCacheState,
 	createPassBuffer,
 	fusePasses,
 	joinBytes,
@@ -164,6 +162,7 @@ import {
 	readCacheRow,
 	readDeviceLimits,
 	readExpertLedger,
+	readPackedCache,
 	readShaderFeatures,
 	renderNumber,
 	resolveArchitectureScales,
@@ -176,7 +175,7 @@ import {
 	yieldFrame,
 	yieldTurn,
 } from '../helpers.js'
-import { isCacheFormat, isExpertPager, isPositiveInteger } from '../validators.js'
+import { isCacheFormat, isExpertPager } from '../validators.js'
 
 /**
  * Runs a backbone's whole forward pass on a WebGPU device as `@orkestrel/wgsl` statements on one
@@ -220,11 +219,6 @@ import { isCacheFormat, isExpertPager, isPositiveInteger } from '../validators.j
  * ```
  */
 export class GraphicsForward implements SelectForwardInterface, BatchForwardInterface {
-	static readonly #packedCache = Symbol.for('@orkestrel/infer:packedCache')
-	static readonly #unpacked = new WeakMap<
-		object,
-		readonly [keys: readonly Float32Array[], values: readonly Float32Array[]]
-	>()
 	readonly #device: GPUDevice
 	readonly #ownsDevice: boolean
 	readonly #context: Omit<ExecutorContext, 'memory' | 'module'>
@@ -289,6 +283,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				| {
 						readonly length: number
 						readonly scratchWord: number
+						readonly remap: ReadonlyMap<number, number>
 						readonly groups: ReadonlyMap<
 							string,
 							{
@@ -469,6 +464,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		| {
 				readonly length: number
 				readonly scratchWord: number
+				readonly remap: ReadonlyMap<number, number>
 				readonly groups: ReadonlyMap<
 					string,
 					{
@@ -787,7 +783,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				'adapter',
 				adapterBuffer,
 				fused.writeBytes,
-				this.#streamAdapterWrites(adapter, adapterLayout, fused.stacked),
+				this.#streamAdapterWrites(adapter, adapterLayout, fused.downOffsets, fused.upOffsets),
 			])
 			this.#adapter = adapter
 			this.#adapterBuffer = adapterBuffer
@@ -2710,34 +2706,17 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}
 		const deltaState = deltaBlocks.length > 0 ? { past: rows, windows, matrices } : undefined
 		if (this.#cacheFormat !== 'F32' && rows > 0 && attnBlocks.length > 0) {
-			const packed = Object.freeze({
-				layout: 'contiguous' as const,
+			return createLazyPackedCacheState({
+				packed: true,
+				layout: 'contiguous',
 				format: this.#cacheFormat,
 				rows,
 				layers: attnBlocks.length,
 				span,
 				stride: rowBytes,
 				buffer: deltaBlocks.length === 0 ? raw : raw.slice(0, attnTotalBytes),
+				...(deltaState === undefined ? {} : { delta: deltaState }),
 			})
-			return Object.defineProperty(
-				{
-					rows,
-					get keys(): readonly Float32Array[] {
-						return GraphicsForward.#materializeContiguous(this, packed)[0]
-					},
-					get values(): readonly Float32Array[] {
-						return GraphicsForward.#materializeContiguous(this, packed)[1]
-					},
-					...(deltaState === undefined ? {} : { delta: deltaState }),
-				},
-				GraphicsForward.#packedCache,
-				{
-					value: packed,
-					enumerable: false,
-					writable: false,
-					configurable: false,
-				},
-			)
 		}
 		const keys: Float32Array[] = []
 		const values: Float32Array[] = []
@@ -2779,7 +2758,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const { groups, head } = this.#context.architecture
 		const span = groups * head
 		const rowBytes = computeCacheRowBytes(span, this.#cacheFormat)
-		const packed = GraphicsForward.#readPackedCache(state)
+		const packed = readPackedCache(state)
 		if (
 			this.#cacheFormat !== 'F32' &&
 			packed !== undefined &&
@@ -2851,100 +2830,6 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			yield* this.#split(buffer, [{ offset: block.offset + 4 * block.values, bytes: values }])
 		}
 		if (state.delta !== undefined) yield* this.#deltaWrites(state.delta)
-	}
-
-	// Validates the non-enumerable raw packed cache carrier attached by `GraphicsForward.#save` or
-	// `Backbone`, returning `undefined` when absent or mismatched.
-	static #readPackedCache(state: object):
-		| {
-				readonly layout: 'contiguous'
-				readonly format: CacheFormat
-				readonly rows: number
-				readonly layers: number
-				readonly span: number
-				readonly stride: number
-				readonly buffer: ArrayBuffer
-		  }
-		| {
-				readonly layout: 'pages'
-				readonly format: CacheFormat
-				readonly rows: number
-				readonly layers: number
-				readonly span: number
-				readonly stride: number
-				readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
-		  }
-		| undefined {
-		const raw: unknown = Reflect.get(state, GraphicsForward.#packedCache)
-		if (!isRecord(raw)) return undefined
-		const { layout, format, rows, layers, span, stride } = raw
-		if (
-			!isCacheFormat(format) ||
-			!isNonNegativeInteger(rows) ||
-			!isPositiveInteger(layers) ||
-			!isPositiveInteger(span) ||
-			!isPositiveInteger(stride)
-		) {
-			return undefined
-		}
-		if (layout === 'contiguous' && isArrayBuffer(raw.buffer)) {
-			if (raw.buffer.byteLength !== layers * 2 * rows * stride) return undefined
-			return { layout, format, rows, layers, span, stride, buffer: raw.buffer }
-		}
-		if (
-			layout === 'pages' &&
-			isArray(raw.pages) &&
-			raw.pages.length === Math.ceil(rows / BATCH_BLOCK) &&
-			raw.pages.every(
-				(item, index): item is Uint8Array<ArrayBuffer> =>
-					isUint8Array(item) &&
-					isArrayBuffer(item.buffer) &&
-					item.byteLength ===
-						layers * 2 * Math.min(BATCH_BLOCK, rows - index * BATCH_BLOCK) * stride,
-			)
-		) {
-			return { layout, format, rows, layers, span, stride, pages: raw.pages }
-		}
-		return undefined
-	}
-
-	// Lazily materializes and memoizes Float32 key/value views over a raw contiguous packed cache.
-	static #materializeContiguous(
-		owner: object,
-		packed: {
-			readonly format: CacheFormat
-			readonly rows: number
-			readonly layers: number
-			readonly span: number
-			readonly stride: number
-			readonly buffer: ArrayBuffer
-		},
-	): readonly [keys: readonly Float32Array[], values: readonly Float32Array[]] {
-		const cached = GraphicsForward.#unpacked.get(owner)
-		if (cached !== undefined) return cached
-		const page: BatchPage = {
-			id: 0,
-			format: packed.format,
-			block: packed.rows,
-			buffer: packed.buffer,
-			stride: packed.stride,
-		}
-		const kvElems = packed.rows * packed.span
-		const keys: Float32Array[] = []
-		const values: Float32Array[] = []
-		for (let layer = 0; layer < packed.layers; layer += 1) {
-			const kOut = new Float32Array(kvElems)
-			const vOut = new Float32Array(kvElems)
-			for (let row = 0; row < packed.rows; row += 1) {
-				readCacheRow(page, layer, false, row, kOut, row * packed.span, packed.span)
-				readCacheRow(page, layer, true, row, vOut, row * packed.span, packed.span)
-			}
-			keys.push(kOut)
-			values.push(vOut)
-		}
-		const result = [keys, values] as const
-		GraphicsForward.#unpacked.set(owner, result)
-		return result
 	}
 
 	// Encodes one block's saved keys or values in the cache format, whole rows alone.
@@ -3217,13 +3102,18 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}
 		const first = await this.#uploadBuffer(
 			uploadBytes,
-			this.#streamAdapterWrites(nextAdapter, baseLayout, packed.stacked),
+			this.#streamAdapterWrites(nextAdapter, baseLayout, packed.downOffsets, packed.upOffsets),
 		)
 		const uploaded =
 			!first.ok && first.oom && this.#evictOldestInactiveAdapter()
 				? await this.#uploadBuffer(
 						uploadBytes,
-						this.#streamAdapterWrites(nextAdapter, baseLayout, packed.stacked),
+						this.#streamAdapterWrites(
+							nextAdapter,
+							baseLayout,
+							packed.downOffsets,
+							packed.upOffsets,
+						),
 					)
 				: first
 		if (!uploaded.ok) {
@@ -5707,19 +5597,21 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		)
 	}
 
-	// Computes fused adapter buffer layout, stacked sibling `A` destinations, and byte count without
-	// reading or allocating any weight arrays.
+	// Computes a deduplicated fused adapter buffer layout placing sibling `A` matrices contiguously
+	// once and remapping `lora` pass word offsets without duplicating weights.
 	#planFusedAdapter(
 		adapter: AdapterInterface,
 		baseLayout: PassAdapterLayout,
 	): {
 		readonly length: number
 		readonly writeBytes: number
-		readonly stacked: ReadonlyMap<number, number>
+		readonly downOffsets: ReadonlyMap<number, number>
+		readonly upOffsets: ReadonlyMap<number, number>
 		readonly meta:
 			| {
 					readonly length: number
 					readonly scratchWord: number
+					readonly remap: ReadonlyMap<number, number>
 					readonly groups: ReadonlyMap<
 						string,
 						{
@@ -5735,11 +5627,12 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			(sum, pair) => sum + 4 * (pair.experts ?? 1) * pair.rank * (pair.columns + pair.rows),
 			0,
 		)
-		if (this.#context.strict) {
+		if (this.#context.strict || adapter.pairs.some((pair) => (pair.experts ?? 1) > 1)) {
 			return {
 				length: baseLayout.length,
 				writeBytes: baseWriteBytes,
-				stacked: new Map(),
+				downOffsets: new Map(),
+				upOffsets: new Map(),
 				meta: undefined,
 			}
 		}
@@ -5751,112 +5644,199 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 			['ssm_beta', 'ssm_alpha'],
 			['ffn_gate', 'ffn_up'],
 		]
-		const stacked = new Map<number, number>()
-		const groups = new Map<
-			string,
-			{
-				readonly stackedDownWord: number
-				readonly totalRank: number
-				readonly offsets: ReadonlyMap<number, number>
-			}
-		>()
-		let cursor = alignOffset(baseLayout.length, alignment)
-		let maxRank = Math.max(1, ...adapter.pairs.map((pair) => pair.rank))
-		let stackedBytes = 0
-		for (let layerIndex = 0; layerIndex < layers.length; layerIndex += 1) {
-			const layer = layers[layerIndex]
-			if (layer === undefined) continue
-			for (const targets of targetGroups) {
-				const members: Array<{
-					readonly pairIndex: number
-					readonly downWord: number
-					readonly rank: number
-					readonly columns: number
-				}> = []
-				for (const target of targets) {
+		const plannedGroups = layers.flatMap((layer) =>
+			targetGroups.flatMap((targets) => {
+				const members = targets.flatMap((target) => {
 					const index = adapter.pairs.findIndex((p) => p.layer === layer && p.target === target)
 					const pair = index === -1 ? undefined : adapter.pairs[index]
 					const offsets = index === -1 ? undefined : baseLayout.pairs[index]
-					if (pair !== undefined && offsets !== undefined) {
-						members.push({
-							pairIndex: index,
-							downWord: offsets.down / 4,
-							rank: pair.rank,
-							columns: pair.columns,
-						})
-					}
-				}
-				if (members.length < 2) continue
-				const cols = members[0]?.columns ?? 0
-				if (cols <= 0 || members.some((m) => m.columns !== cols)) continue
-				const totalRank = members.reduce((sum, m) => sum + m.rank, 0)
-				maxRank = Math.max(maxRank, totalRank)
-				const offMap = new Map<number, number>()
-				const byteOffset = alignOffset(cursor, alignment)
-				let rankCursor = 0
-				let writeCursor = byteOffset
-				for (let memberIndex = 0; memberIndex < members.length; memberIndex += 1) {
-					const member = members[memberIndex]
-					if (member === undefined) continue
-					offMap.set(member.downWord, rankCursor)
-					stacked.set(member.pairIndex, writeCursor)
-					const spanBytes = 4 * member.rank * member.columns
-					rankCursor += member.rank
-					writeCursor += spanBytes
-					stackedBytes += spanBytes
-				}
-				cursor = alignOffset(byteOffset + 4 * totalRank * cols, alignment)
-				groups.set(members.map((m) => m.downWord).join(','), {
-					stackedDownWord: byteOffset / 4,
-					totalRank,
-					offsets: offMap,
+					return pair !== undefined && offsets !== undefined && (pair.experts ?? 1) === 1
+						? [
+								{
+									pairIndex: index,
+									downWord: offsets.down / 4,
+									rank: pair.rank,
+									columns: pair.columns,
+								},
+							]
+						: []
 				})
-			}
-		}
+				if (members.length < 2) return []
+				const cols = members[0]?.columns ?? 0
+				if (cols <= 0 || members.some((m) => m.columns !== cols)) return []
+				const totalRank = members.reduce((sum, m) => sum + m.rank, 0)
+				return [{ members, cols, totalRank }]
+			}),
+		)
+		const groupedPairs = new Set(
+			plannedGroups.flatMap((group) => group.members.map((m) => m.pairIndex)),
+		)
+		const maxRank = Math.max(
+			1,
+			...adapter.pairs.map((pair) => pair.rank),
+			...plannedGroups.map((group) => group.totalRank),
+		)
 		const active = Math.min(this.#context.limit, FORWARD_CHUNK)
-		const scratchOffset = alignOffset(cursor, alignment)
-		const totalLength = alignOffset(scratchOffset + 4 * active * maxRank, alignment)
+		const scratchBytes = alignOffset(Math.max(16, 4 * active * maxRank), alignment)
+		const afterGroups = plannedGroups.reduce<{
+			readonly cursor: number
+			readonly down: ReadonlyArray<readonly [number, number]>
+			readonly remap: ReadonlyArray<readonly [number, number]>
+			readonly groups: ReadonlyArray<
+				readonly [
+					string,
+					{
+						readonly stackedDownWord: number
+						readonly totalRank: number
+						readonly offsets: ReadonlyMap<number, number>
+					},
+				]
+			>
+		}>(
+			(state, group) => {
+				const byteOffset = alignOffset(state.cursor, alignment)
+				const packed = group.members.reduce<{
+					readonly rank: number
+					readonly write: number
+					readonly offsets: ReadonlyArray<readonly [number, number]>
+					readonly down: ReadonlyArray<readonly [number, number]>
+					readonly remap: ReadonlyArray<readonly [number, number]>
+				}>(
+					(acc, member) => ({
+						rank: acc.rank + member.rank,
+						write: acc.write + 4 * member.rank * member.columns,
+						offsets: [...acc.offsets, [member.downWord, acc.rank]],
+						down: [...acc.down, [member.pairIndex, acc.write]],
+						remap: [...acc.remap, [member.downWord, acc.write / 4]],
+					}),
+					{ rank: 0, write: byteOffset, offsets: [], down: [], remap: [] },
+				)
+				const nextCursor = alignOffset(byteOffset + 4 * group.totalRank * group.cols, alignment)
+				return {
+					cursor: nextCursor,
+					down: [...state.down, ...packed.down],
+					remap: [...state.remap, ...packed.remap],
+					groups: [
+						...state.groups,
+						[
+							group.members.map((m) => m.downWord).join(','),
+							{
+								stackedDownWord: byteOffset / 4,
+								totalRank: group.totalRank,
+								offsets: new Map(packed.offsets),
+							},
+						],
+					],
+				}
+			},
+			{ cursor: scratchBytes, down: [], remap: [], groups: [] },
+		)
+		const indexedPairs = Array.from(adapter.pairs.entries())
+		const afterDown = indexedPairs
+			.filter(([index]) => !groupedPairs.has(index))
+			.reduce<{
+				readonly cursor: number
+				readonly down: ReadonlyArray<readonly [number, number]>
+				readonly remap: ReadonlyArray<readonly [number, number]>
+			}>(
+				(state, [index, pair]) => {
+					const baseOffsets = baseLayout.pairs[index]
+					if (baseOffsets === undefined) return state
+					const off = alignOffset(state.cursor, alignment)
+					const spanBytes = 4 * (pair.experts ?? 1) * pair.rank * pair.columns
+					return {
+						cursor: alignOffset(off + spanBytes, alignment),
+						down: [...state.down, [index, off]],
+						remap: [...state.remap, [baseOffsets.down / 4, off / 4]],
+					}
+				},
+				{ cursor: afterGroups.cursor, down: afterGroups.down, remap: afterGroups.remap },
+			)
+		const afterUp = indexedPairs.reduce<{
+			readonly cursor: number
+			readonly up: ReadonlyArray<readonly [number, number]>
+			readonly remap: ReadonlyArray<readonly [number, number]>
+		}>(
+			(state, [index, pair]) => {
+				const baseOffsets = baseLayout.pairs[index]
+				if (baseOffsets === undefined) return state
+				const off = alignOffset(state.cursor, alignment)
+				const spanBytes = 4 * (pair.experts ?? 1) * pair.rows * pair.rank
+				return {
+					cursor: alignOffset(off + spanBytes, alignment),
+					up: [...state.up, [index, off]],
+					remap: [...state.remap, [baseOffsets.up / 4, off / 4]],
+				}
+			},
+			{ cursor: afterDown.cursor, up: [], remap: afterDown.remap },
+		)
+		const downOffsets = new Map(afterDown.down)
+		const upOffsets = new Map(afterUp.up)
+		const remap = new Map(afterUp.remap)
+		const groups = new Map(afterGroups.groups)
+		const totalLength = alignOffset(afterUp.cursor, alignment)
 		if (totalLength > this.#limits.buffer || totalLength > this.#limits.binding) {
 			return {
 				length: baseLayout.length,
 				writeBytes: baseWriteBytes,
-				stacked: new Map(),
+				downOffsets: new Map(),
+				upOffsets: new Map(),
 				meta: undefined,
 			}
 		}
 		return {
 			length: totalLength,
-			writeBytes: baseWriteBytes + stackedBytes,
-			stacked,
+			writeBytes: baseWriteBytes,
+			downOffsets,
+			upOffsets,
 			meta: {
 				length: totalLength,
-				scratchWord: scratchOffset / 4,
+				scratchWord: 0,
+				remap,
 				groups,
 			},
 		}
 	}
 
-	// Yields per-pair base writes and any stacked sibling `A` duplicate, reading each pair once.
+	// Yields each pair's down and up matrices once at their planned deduplicated offsets.
 	*#streamAdapterWrites(
 		adapter: AdapterInterface,
 		baseLayout: PassAdapterLayout,
-		stacked: ReadonlyMap<number, number>,
+		downOffsets: ReadonlyMap<number, number>,
+		upOffsets: ReadonlyMap<number, number>,
 	): Generator<PassWrite> {
 		for (const [index, pair] of adapter.pairs.entries()) {
 			const offsets = baseLayout.pairs[index]
 			if (offsets === undefined) continue
 			const { down, up } = pair
-			const downBytes = new Uint8Array(down.buffer, down.byteOffset, down.byteLength)
-			yield { offset: offsets.down, bytes: downBytes }
-			const stackedOffset = stacked.get(index)
-			if (stackedOffset !== undefined) {
-				yield { offset: stackedOffset, bytes: downBytes }
+			yield {
+				offset: downOffsets.get(index) ?? offsets.down,
+				bytes: new Uint8Array(down.buffer, down.byteOffset, down.byteLength),
 			}
 			yield {
-				offset: offsets.up,
+				offset: upOffsets.get(index) ?? offsets.up,
 				bytes: new Uint8Array(up.buffer, up.byteOffset, up.byteLength),
 			}
 		}
+	}
+
+	// Remaps a standalone `lora` pass's weight word offset and buffer binding size to the deduplicated layout.
+	#remapAdapterPass(pass: PassDispatch): PassDispatch {
+		const fusedMeta = this.#fusedAdapter
+		if (this.#context.strict || fusedMeta === undefined || pass.program !== 'lora') return pass
+		const adapterBufIdx =
+			1 +
+			this.#weightBuffers.length +
+			this.#cacheBuffers.length +
+			(this.#singleTableBuffer === undefined ? 0 : 1)
+		const oldWord = pass.parameters[1] ?? 0
+		const nextWord = fusedMeta.remap.get(oldWord) ?? oldWord
+		const nextBindings = pass.bindings.map((binding) =>
+			binding.buffer === adapterBufIdx ? { ...binding, size: fusedMeta.length } : binding,
+		)
+		const nextParams = pass.parameters.slice()
+		nextParams[1] = nextWord
+		return { ...pass, bindings: nextBindings, parameters: nextParams }
 	}
 
 	// Merges Q8_0 or Q4_K `multiply` + trailing `lora` pairs (+ optional SwiGLU `gate`) into `multiplyLora`.
@@ -5892,7 +5872,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				(p0.format !== 'Q8_0' && p0.format !== 'Q4_K') ||
 				(p0.parameters[8] ?? 0) !== 0
 			) {
-				output.push(p0)
+				output.push(this.#remapAdapterPass(p0))
 				cursor.idx = i + 1
 				continue
 			}
@@ -5913,7 +5893,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				count <= 16
 			const disjoint = src + count * cols <= dst || dst + count * stride <= src
 			if (!aligned || !disjoint) {
-				output.push(p0)
+				output.push(this.#remapAdapterPass(p0))
 				cursor.idx = i + 1
 				continue
 			}
@@ -6016,7 +5996,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 								bindings: [m.proj.bindings[0] ?? adapterBind, adapterBind],
 								parameters: [
 									m.proj.parameters[0] ?? 0,
-									m.proj.parameters[1] ?? 0,
+									fusedMeta.remap.get(m.proj.parameters[1] ?? 0) ?? m.proj.parameters[1] ?? 0,
 									fusedMeta.scratchWord + runOff.cur,
 									src,
 									cols,
@@ -6050,7 +6030,9 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 							hStride,
 							0,
 							gWidth,
-							gateSlice?.upWord ?? 0,
+							gateSlice === undefined
+								? 0
+								: (fusedMeta.remap.get(gateSlice.upWord) ?? gateSlice.upWord),
 							gateSlice === undefined
 								? 0
 								: fusedMeta.scratchWord + (emitOffsets.get(gateSlice.downWord) ?? 0),
@@ -6058,7 +6040,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 							gateSlice?.factorBits ?? 0,
 							0,
 							gWidth,
-							upSlice?.upWord ?? 0,
+							upSlice === undefined ? 0 : (fusedMeta.remap.get(upSlice.upWord) ?? upSlice.upWord),
 							upSlice === undefined
 								? 0
 								: fusedMeta.scratchWord + (emitOffsets.get(upSlice.downWord) ?? 0),
@@ -6126,7 +6108,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 							bindings: [m.proj.bindings[0] ?? adapterBind, adapterBind],
 							parameters: [
 								m.proj.parameters[0] ?? 0,
-								m.proj.parameters[1] ?? 0,
+								fusedMeta.remap.get(m.proj.parameters[1] ?? 0) ?? m.proj.parameters[1] ?? 0,
 								fusedMeta.scratchWord + runOff.cur,
 								src,
 								cols,
@@ -6161,19 +6143,19 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 						hStride,
 						s0 === undefined ? 0 : s0.dst - dst,
 						s0 === undefined ? 0 : s0.dst - dst + s0.rows,
-						s0?.upWord ?? 0,
+						s0 === undefined ? 0 : (fusedMeta.remap.get(s0.upWord) ?? s0.upWord),
 						s0 === undefined ? 0 : fusedMeta.scratchWord + (emitOffsets.get(s0.downWord) ?? 0),
 						s0?.rank ?? 0,
 						s0?.factorBits ?? 0,
 						s1 === undefined ? 0 : s1.dst - dst,
 						s1 === undefined ? 0 : s1.dst - dst + s1.rows,
-						s1?.upWord ?? 0,
+						s1 === undefined ? 0 : (fusedMeta.remap.get(s1.upWord) ?? s1.upWord),
 						s1 === undefined ? 0 : fusedMeta.scratchWord + (emitOffsets.get(s1.downWord) ?? 0),
 						s1?.rank ?? 0,
 						s1?.factorBits ?? 0,
 						s2 === undefined ? 0 : s2.dst - dst,
 						s2 === undefined ? 0 : s2.dst - dst + s2.rows,
-						s2?.upWord ?? 0,
+						s2 === undefined ? 0 : (fusedMeta.remap.get(s2.upWord) ?? s2.upWord),
 						s2 === undefined ? 0 : fusedMeta.scratchWord + (emitOffsets.get(s2.downWord) ?? 0),
 						s2?.rank ?? 0,
 						s2?.factorBits ?? 0,
@@ -9242,7 +9224,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		const segment: PassDispatch[] = []
 		for (const entry of ops) {
 			if (entry.op === 'pass') {
-				segment.push(entry.pass)
+				segment.push(this.#remapAdapterPass(entry.pass))
 				continue
 			}
 			if (segment.length > 0) {

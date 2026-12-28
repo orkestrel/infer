@@ -40,6 +40,7 @@ import type {
 	MatrixLayout,
 	MoEBlock,
 	OptimizerStep,
+	PackedCacheWire,
 	ParameterReading,
 	ParameterScale,
 	ParameterState,
@@ -120,6 +121,7 @@ import {
 	ADAPTER_TARGETS,
 	ADAPTER_TARGET_SPECS,
 	ARCHITECTURE_FAMILIES,
+	BATCH_BLOCK,
 	CACHE_FORMATS,
 	DIFFUSER_ADAPTER_TARGETS,
 	FORWARD_RUNTIMES,
@@ -2175,6 +2177,7 @@ export function isForwardSetup(value: unknown): value is ForwardSetup {
 					cache: isCacheFormat,
 					adapters: isPositiveInteger,
 					budget: isPositiveInteger,
+					bindings: isPositiveInteger,
 					features: isRecord,
 					languages: arrayOf(isString),
 				},
@@ -2194,6 +2197,7 @@ export function isForwardSetup(value: unknown): value is ForwardSetup {
 					'cache',
 					'adapters',
 					'budget',
+					'bindings',
 					'features',
 					'languages',
 				],
@@ -2352,14 +2356,97 @@ export function isBaseQuantizeInput(value: unknown): value is BaseQuantizeInput 
 }
 
 /**
+ * Checks whether a value is a compact packed `Q8_0` or `F16` KV cache wire carrier whose byte
+ * lengths match its declared shape.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `PackedCacheWire`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isPackedCacheWire(null) // false
+ * ```
+ */
+export function isPackedCacheWire(value: unknown): value is PackedCacheWire {
+	return holds(() => {
+		if (!isRecord(value) || value.packed !== true) return false
+		const { layout, format, rows, layers, span, stride, delta } = value
+		if (
+			!isCacheFormat(format) ||
+			format === 'F32' ||
+			!isPositiveInteger(rows) ||
+			!isPositiveInteger(layers) ||
+			!isPositiveInteger(span) ||
+			!isPositiveInteger(stride) ||
+			(delta !== undefined && !isDeltaState(delta))
+		) {
+			return false
+		}
+		const minStride = format === 'F16' ? span * 2 : Math.ceil(span / 32) * 2 + span
+		if (!isSafeInteger(minStride) || stride < minStride) return false
+		const expectedBytes = layers * 2 * rows * stride
+		if (!isSafeInteger(expectedBytes)) return false
+		if (layout === 'contiguous') {
+			return (
+				recordOf(
+					{
+						packed: literalOf(true),
+						layout: literalOf('contiguous'),
+						format: isCacheFormat,
+						rows: isPositiveInteger,
+						layers: isPositiveInteger,
+						span: isPositiveInteger,
+						stride: isPositiveInteger,
+						buffer: isArrayBuffer,
+						delta: isDeltaState,
+					},
+					['delta'],
+				)(value) &&
+				!value.buffer.detached &&
+				value.buffer.byteLength === expectedBytes
+			)
+		}
+		if (layout === 'pages') {
+			return (
+				recordOf(
+					{
+						packed: literalOf(true),
+						layout: literalOf('pages'),
+						format: isCacheFormat,
+						rows: isPositiveInteger,
+						layers: isPositiveInteger,
+						span: isPositiveInteger,
+						stride: isPositiveInteger,
+						pages: arrayOf(
+							(item: unknown): item is Uint8Array<ArrayBuffer> =>
+								isUint8Array(item) && isArrayBuffer(item.buffer) && !item.buffer.detached,
+						),
+						delta: isDeltaState,
+					},
+					['delta'],
+				)(value) &&
+				value.pages.length === Math.ceil(rows / BATCH_BLOCK) &&
+				value.pages.every(
+					(item, index) =>
+						item.byteLength ===
+						layers * 2 * Math.min(BATCH_BLOCK, rows - index * BATCH_BLOCK) * stride,
+				)
+			)
+		}
+		return false
+	})
+}
+
+/**
  * Checks whether a value is a forward worker's reply: exactly its `id`, a positive integer, its
  * `outcome`, and what that outcome carries.
  *
  * @remarks
  * A `value` reply carries an optional `value`: a `Float32Array` over an `ArrayBuffer` of its own, a
- * selection, a round result, a prefill result, a cache copy, a score, or a batch value of its
- * `logits`, `pages`, `deltas`, optional `selections`, and `evictedDeltas`. A `fault` reply carries
- * its `error`, as `isForwardFault` reads it. A `block` or `pass` reply carries nothing more.
+ * selection, a round result, a prefill result, a cache copy, a compact `PackedCacheWire`, a score,
+ * or a batch value of its `logits`, `pages`, `deltas`, optional `selections`, and `evictedDeltas`.
+ * A `fault` reply carries its `error`, as `isForwardFault` reads it. A `block` or `pass` reply
+ * carries nothing more.
  *
  * @param value - The value to inspect
  * @returns True if the value is a record of exactly those members; false otherwise
@@ -2383,6 +2470,7 @@ export function isForwardReply(value: unknown): value is ForwardReply {
 					isRoundResult,
 					isPrefillResult,
 					isCacheState,
+					isPackedCacheWire,
 					isScoreResult,
 					recordOf(
 						{

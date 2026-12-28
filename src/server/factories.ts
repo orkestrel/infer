@@ -428,6 +428,7 @@ export async function createThreadForward(
 		...pickDefined({
 			stop,
 			adapter: adapter?.digest,
+			members: adapter?.members?.map((member) => member.digest),
 			patch: patch?.digest,
 		}),
 	})

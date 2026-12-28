@@ -236,6 +236,7 @@ import {
 	readForwardRun,
 	createMockGraphicsDevice,
 	createRecordingAdapter,
+	createRecordingPort,
 	createValidatedMockDevice,
 	recordUploads,
 } from './setup.js'
@@ -3937,5 +3938,32 @@ describe('createValidatedMockDevice', () => {
 		expect(mock.report.aliasViolations).toHaveLength(1)
 		storageBuf.destroy()
 		expect(mock.report.destroyed.has(storageBuf)).toBe(true)
+	})
+
+	it('records adapt inputs and buffered batch page counts while forwarding in createRecordingPort', async () => {
+		const { port1, port2 } = new MessageChannel()
+		onTestFinished(() => port1.close())
+		onTestFinished(() => port2.close())
+		const received: unknown[] = []
+		port2.addEventListener('message', (event) => received.push(event.data))
+		port2.start()
+		const spy = createRecordingPort(port1)
+		const transferred = new ArrayBuffer(16)
+		spy.port.postMessage({ id: 1, command: 'adapt', input: { digest: 'a'.repeat(64), scale: 0.5 } })
+		spy.port.postMessage(
+			{
+				id: 2,
+				command: 'batch',
+				input: {
+					spans: [{ pages: [{ id: 1, buffer: transferred }, { id: 2 }] }, { pages: [{ id: 3 }] }],
+				},
+			},
+			[transferred],
+		)
+		spy.port.postMessage({ id: 3, command: 'save', input: { rows: 1 } })
+		await waitForDelay(20)
+		expect(spy.adapt.calls).toStrictEqual([[{ digest: 'a'.repeat(64), scale: 0.5 }]])
+		expect(spy.batchWithBuffer.calls).toStrictEqual([[1]])
+		expect(received).toHaveLength(3)
 	})
 })

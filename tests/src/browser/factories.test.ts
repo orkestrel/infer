@@ -674,4 +674,39 @@ describe('browser factories', () => {
 		expect(owned).toBe(false)
 		expect(languages).toBe(navigator.gpu.wgslLanguageFeatures)
 	})
+
+	it('forwards WorkerForwardOptions.bindings into ForwardSetup and rejects invalid counts with ARGUMENT', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 12)
+		await options.executor.destroy()
+		for (const invalid of [0, -1, 1.5]) {
+			await expect(
+				createWorkerForward({
+					context: options.context,
+					weights: options.weights,
+					bindings: invalid,
+				}),
+			).rejects.toMatchObject({ code: 'ARGUMENT', context: { bindings: invalid } })
+		}
+		const source = `export function createForwardWorker(options) {
+	const { port } = options
+	port.addEventListener('message', (event) => {
+		const bindings = event.data?.bindings
+		port.postMessage(bindings === 3 ? { ready: true } : { error: { code: 'ARGUMENT', message: 'bindings mismatch: ' + String(bindings) } })
+		port.addEventListener('message', (req) => {
+			if (req.data?.command === 'destroy') port.postMessage({ id: req.data.id, outcome: 'value' })
+		})
+	}, { once: true })
+}
+`
+		const address = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))
+		onTestFinished(() => URL.revokeObjectURL(address))
+		const forward = await createWorkerForward({
+			context: options.context,
+			weights: options.weights,
+			bindings: 3,
+			address,
+		})
+		onTestFinished(() => forward.destroy())
+		expect(forward).toBeInstanceOf(PortForward)
+	})
 })

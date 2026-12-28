@@ -62,6 +62,9 @@ import type {
 	BatchPage,
 	BindingKey,
 	CacheSnapshot,
+	CacheState,
+	PackedCacheCarrier,
+	PackedCacheWire,
 	ChatFormatResult,
 	ChatTemplateRenderOptions,
 	DeviceReading,
@@ -256,12 +259,14 @@ import {
 } from '@orkestrel/wgsl'
 import {
 	admitValue,
+	arrayOf,
 	attempt,
 	canonicalStringify,
 	defaultOption,
 	describeFaults,
 	holds,
 	isArray,
+	isArrayBuffer,
 	isBoolean,
 	isFiniteNumber,
 	isFloat32Array,
@@ -461,6 +466,7 @@ import {
 	DIFFUSER_NOISE_STREAM,
 	DIFFUSER_SPACINGS,
 	DIFFUSER_STRIP_LIMIT,
+	BATCH_BLOCK,
 } from './constants.js'
 import { headRecordContract } from './contracts.js'
 import { isInferError, InferError } from './errors.js'
@@ -23902,6 +23908,220 @@ export function writeSharedEmbedding(owner: object, entry: SharedEmbedding): voi
 		})
 	}
 	store.set(owner, entry)
+}
+
+/**
+ * Materializes and memoizes `Float32Array` key and value arrays for a compact packed cache carrier
+ * attached to `owner`.
+ *
+ * @param owner - The `CacheState` object that memoizes the unpacked views
+ * @param carrier - The compact packed cache carrier to decode
+ * @returns The unpacked `[keys, values]` arrays in attention-layer order
+ *
+ * @example
+ * ```ts
+ * const carrier: PackedCacheCarrier = { layout: 'contiguous', format: 'F16', rows: 1, layers: 1, span: 4, stride: 8, buffer: new ArrayBuffer(16) }
+ * const [keys, values] = unpackPackedCache({}, carrier)
+ * keys.length === 1 && values.length === 1 // true
+ * ```
+ */
+export function unpackPackedCache(
+	owner: object,
+	carrier: PackedCacheCarrier,
+): readonly [keys: readonly Float32Array[], values: readonly Float32Array[]] {
+	const slot = Symbol.for('@orkestrel/infer:packedCacheUnpacked')
+	const previous: unknown = Reflect.get(owner, slot)
+	if (
+		isRecord(previous) &&
+		previous.carrier === carrier &&
+		isArray(previous.unpacked) &&
+		previous.unpacked.length === 2
+	) {
+		const isFloat32List = arrayOf(isFloat32Array)
+		const cachedKeys = previous.unpacked[0]
+		const cachedValues = previous.unpacked[1]
+		if (isFloat32List(cachedKeys) && isFloat32List(cachedValues)) {
+			return [cachedKeys, cachedValues]
+		}
+	}
+	const keys = Array.from(
+		{ length: carrier.layers },
+		() => new Float32Array(carrier.rows * carrier.span),
+	)
+	const values = Array.from(
+		{ length: carrier.layers },
+		() => new Float32Array(carrier.rows * carrier.span),
+	)
+	if (carrier.layout === 'contiguous') {
+		const page: BatchPage = {
+			id: 0,
+			format: carrier.format,
+			block: carrier.rows,
+			buffer: carrier.buffer,
+			stride: carrier.stride,
+		}
+		for (let layer = 0; layer < carrier.layers; layer += 1) {
+			const kOut = keys[layer]
+			const vOut = values[layer]
+			if (kOut === undefined || vOut === undefined) continue
+			for (let row = 0; row < carrier.rows; row += 1) {
+				readCacheRow(page, layer, false, row, kOut, row * carrier.span, carrier.span)
+				readCacheRow(page, layer, true, row, vOut, row * carrier.span, carrier.span)
+			}
+		}
+	} else {
+		for (let pageIndex = 0; pageIndex < carrier.pages.length; pageIndex += 1) {
+			const bytes = carrier.pages[pageIndex]
+			if (bytes === undefined) continue
+			const block = Math.min(BATCH_BLOCK, carrier.rows - pageIndex * BATCH_BLOCK)
+			const buffer =
+				bytes.byteOffset === 0 && bytes.buffer.byteLength === bytes.byteLength
+					? bytes.buffer
+					: bytes.slice().buffer
+			const source: BatchPage = {
+				id: pageIndex,
+				format: carrier.format,
+				block,
+				buffer,
+				stride: carrier.stride,
+			}
+			for (let layer = 0; layer < carrier.layers; layer += 1) {
+				const key = keys[layer]
+				const value = values[layer]
+				if (key === undefined || value === undefined) continue
+				for (let inPage = 0; inPage < block; inPage += 1) {
+					const offset = (pageIndex * BATCH_BLOCK + inPage) * carrier.span
+					readCacheRow(source, layer, false, inPage, key, offset, carrier.span)
+					readCacheRow(source, layer, true, inPage, value, offset, carrier.span)
+				}
+			}
+		}
+	}
+	const result = [keys, values] as const
+	Object.defineProperty(owner, slot, {
+		value: { carrier, unpacked: result },
+		enumerable: false,
+		configurable: true,
+	})
+	return result
+}
+
+/**
+ * Reads and validates the non-enumerable compact packed cache carrier attached to a `CacheState`,
+ * returning `undefined` when absent or malformed.
+ *
+ * @param state - The cache state object to inspect
+ * @returns The validated packed carrier, or `undefined`
+ *
+ * @example
+ * ```ts
+ * readPackedCache({ rows: 1, keys: [], values: [] }) // undefined
+ * ```
+ */
+export function readPackedCache(state: object): PackedCacheCarrier | undefined {
+	const raw: unknown = Reflect.get(state, Symbol.for('@orkestrel/infer:packedCache'))
+	if (!isRecord(raw)) return undefined
+	const { layout, format, rows, layers, span, stride } = raw
+	if (
+		!isCacheFormat(format) ||
+		format === 'F32' ||
+		!isPositiveInteger(rows) ||
+		!isPositiveInteger(layers) ||
+		!isPositiveInteger(span) ||
+		!isPositiveInteger(stride)
+	) {
+		return undefined
+	}
+	const minStride = computeCacheRowBytes(span, format)
+	if (!isSafeInteger(minStride) || stride < minStride) return undefined
+	const expectedBytes = layers * 2 * rows * stride
+	if (!isSafeInteger(expectedBytes)) return undefined
+	if (layout === 'contiguous' && isArrayBuffer(raw.buffer) && !raw.buffer.detached) {
+		if (raw.buffer.byteLength !== expectedBytes) return undefined
+		return { layout, format, rows, layers, span, stride, buffer: raw.buffer }
+	}
+	if (
+		layout === 'pages' &&
+		isArray(raw.pages) &&
+		raw.pages.length === Math.ceil(rows / BATCH_BLOCK) &&
+		raw.pages.every(
+			(item, index): item is Uint8Array<ArrayBuffer> =>
+				isUint8Array(item) &&
+				isArrayBuffer(item.buffer) &&
+				!item.buffer.detached &&
+				item.byteLength === layers * 2 * Math.min(BATCH_BLOCK, rows - index * BATCH_BLOCK) * stride,
+		)
+	) {
+		return { layout, format, rows, layers, span, stride, pages: raw.pages }
+	}
+	return undefined
+}
+
+/**
+ * Wraps a validated compact packed cache carrier in a `CacheState` whose `keys` and `values`
+ * materialize lazily on read while preserving the raw non-enumerable carrier.
+ *
+ * @param wire - The packed cache carrier to wrap
+ * @returns A `CacheState` carrying the raw packed bytes on `Symbol.for('@orkestrel/infer:packedCache')`
+ *
+ * @example
+ * ```ts
+ * const wire: PackedCacheWire = { packed: true, layout: 'contiguous', format: 'F16', rows: 1, layers: 1, span: 4, stride: 8, buffer: new ArrayBuffer(16) }
+ * const state = createLazyPackedCacheState(wire)
+ * state.rows === 1 // true
+ * ```
+ */
+export function createLazyPackedCacheState(wire: PackedCacheWire): CacheState {
+	const carrier: PackedCacheCarrier =
+		wire.layout === 'contiguous'
+			? Object.freeze({
+					layout: 'contiguous' as const,
+					format: wire.format,
+					rows: wire.rows,
+					layers: wire.layers,
+					span: wire.span,
+					stride: wire.stride,
+					buffer: wire.buffer,
+				})
+			: Object.freeze({
+					layout: 'pages' as const,
+					format: wire.format,
+					rows: wire.rows,
+					layers: wire.layers,
+					span: wire.span,
+					stride: wire.stride,
+					pages: wire.pages,
+				})
+	const state: {
+		readonly rows: number
+		readonly delta?: DeltaState
+		keys: readonly Float32Array[]
+		values: readonly Float32Array[]
+	} = {
+		rows: wire.rows,
+		keys: [],
+		values: [],
+		...(wire.delta === undefined ? {} : { delta: wire.delta }),
+	}
+	Object.defineProperties(state, {
+		keys: {
+			enumerable: true,
+			configurable: true,
+			get: () => unpackPackedCache(state, carrier)[0],
+		},
+		values: {
+			enumerable: true,
+			configurable: true,
+			get: () => unpackPackedCache(state, carrier)[1],
+		},
+		[Symbol.for('@orkestrel/infer:packedCache')]: {
+			value: carrier,
+			enumerable: false,
+			writable: false,
+			configurable: false,
+		},
+	})
+	return state
 }
 
 /**

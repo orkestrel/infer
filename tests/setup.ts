@@ -186,6 +186,7 @@ import {
 	importBase,
 	importTensors,
 	interleaveRotary,
+	isForwardRequest,
 	joinBytes,
 	listLlamaTensors,
 	LLAMA_TENSORS,
@@ -300,8 +301,10 @@ import {
 	arrayOf,
 	attempt,
 	createContract,
+	isArray,
 	isBoolean,
 	isFiniteNumber,
+	isRecord,
 	isString,
 	literalOf,
 	parseJSON,
@@ -25194,5 +25197,53 @@ export function createValidatedMockDevice(limits: {
 	return {
 		device,
 		report,
+	}
+}
+
+/**
+ * Wraps a `MessagePort` to record outbound `adapt` payloads and per-`batch` page-buffer uploads.
+ */
+export function createRecordingPort(port: MessagePort): {
+	readonly port: {
+		readonly postMessage: (message: unknown, transfer?: Transferable[]) => void
+		readonly addEventListener: (type: 'message', listener: (event: MessageEvent) => void) => void
+		readonly removeEventListener: (type: 'message', listener: (event: MessageEvent) => void) => void
+		readonly start: () => void
+		readonly close: () => void
+	}
+	readonly adapt: RecorderInterface<readonly [input: unknown]>
+	readonly batchWithBuffer: RecorderInterface<readonly [count: number]>
+} {
+	const adapt = createRecorder<readonly [input: unknown]>()
+	const batchWithBuffer = createRecorder<readonly [count: number]>()
+	return {
+		port: {
+			postMessage: (message: unknown, transfer?: Transferable[]) => {
+				if (isForwardRequest(message) && message.command === 'adapt') {
+					adapt.handler(message.input)
+				}
+				if (isForwardRequest(message) && message.command === 'batch') {
+					const spans =
+						isRecord(message.input) && isArray(message.input.spans) ? message.input.spans : []
+					const count = spans.reduce<number>((total, span) => {
+						const pages = isRecord(span) && isArray(span.pages) ? span.pages : []
+						return (
+							total + pages.filter((page) => isRecord(page) && page.buffer !== undefined).length
+						)
+					}, 0)
+					batchWithBuffer.handler(count)
+				}
+				if (transfer !== undefined) port.postMessage(message, transfer)
+				else port.postMessage(message)
+			},
+			addEventListener: (type: 'message', listener: (event: MessageEvent) => void) =>
+				port.addEventListener(type, listener),
+			removeEventListener: (type: 'message', listener: (event: MessageEvent) => void) =>
+				port.removeEventListener(type, listener),
+			start: () => port.start(),
+			close: () => port.close(),
+		},
+		adapt,
+		batchWithBuffer,
 	}
 }

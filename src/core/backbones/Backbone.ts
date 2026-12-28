@@ -55,11 +55,9 @@ import type {
 import type { OptionFieldsFor } from '@orkestrel/contract'
 import {
 	defaultOption,
-	isArrayBuffer,
 	isBoolean,
 	isFiniteNumber,
 	isFunction,
-	isNonNegativeInteger,
 	isNumber,
 	isObject,
 	isRecord,
@@ -107,11 +105,13 @@ import {
 	computeTokenConfidence,
 	computeTopK,
 	countSequenceRows,
+	createLazyPackedCacheState,
 	decodeDeltaSnapshot,
 	encodeDeltaSnapshot,
 	matchesCount,
 	matchesOutOfVocabulary,
 	readCacheRow,
+	readPackedCache,
 	readSharedEmbedding,
 	renderNumber,
 	resolveSelectAdjustment,
@@ -122,7 +122,7 @@ import {
 import { isExpertPager } from '../validators.js'
 import { KernelForward } from '../forwards/KernelForward.js'
 import { Sampler } from '../samplers/Sampler.js'
-import { isCacheFormat, isPositiveInteger, isSelectForward } from '../validators.js'
+import { isCacheFormat, isSelectForward } from '../validators.js'
 
 /**
  * Embeds token states, predicts next-token logits, and generates token ids with a Llama or a Qwen3.5
@@ -237,11 +237,6 @@ import { isCacheFormat, isPositiveInteger, isSelectForward } from '../validators
  * ```
  */
 export class Backbone implements BackboneInterface {
-	static readonly #packedCache = Symbol.for('@orkestrel/infer:packedCache')
-	static readonly #unpacked = new WeakMap<
-		object,
-		readonly [keys: readonly Float32Array[], values: readonly Float32Array[]]
-	>()
 	readonly #context: ExecutorContext
 	readonly #executor: ExecutorInterface
 	readonly #forward: ForwardInterface
@@ -2072,7 +2067,7 @@ export class Backbone implements BackboneInterface {
 		const span = architecture.groups * architecture.head
 		const attention = computeMixers(architecture).filter((mixer) => mixer === 'attention').length
 		const stride = computeCacheRowBytes(span, format)
-		const packed = Backbone.#readPackedCache(state)
+		const packed = readPackedCache(state)
 		const direct =
 			format !== 'F32' &&
 			packed !== undefined &&
@@ -2224,7 +2219,7 @@ export class Backbone implements BackboneInterface {
 		const span = architecture.groups * architecture.head
 		const attention = computeMixers(architecture).filter((mixer) => mixer === 'attention').length
 		const stride = computeCacheRowBytes(span, format)
-		const packed = Backbone.#readPackedCache(state)
+		const packed = readPackedCache(state)
 		const direct =
 			format !== 'F32' &&
 			rows > 0 &&
@@ -2324,48 +2319,20 @@ export class Backbone implements BackboneInterface {
 		const attention = computeMixers(architecture).filter((mixer) => mixer === 'attention').length
 		if (format !== 'F32' && rows > 0 && attention > 0) {
 			this.#validateSnapshotPages(rows, format, pages)
-			return Backbone.#createLazyPackedState(
-				rows,
+			return createLazyPackedCacheState({
+				packed: true,
+				layout: 'pages',
 				format,
-				attention,
+				rows,
+				layers: attention,
 				span,
-				computeCacheRowBytes(span, format),
+				stride: computeCacheRowBytes(span, format),
 				pages,
-				delta,
-			)
+				...(delta === undefined ? {} : { delta }),
+			})
 		}
 		const [keys, values] = this.#unpackPages(rows, format, pages)
 		return { rows, keys, values, ...(delta === undefined ? {} : { delta }) }
-	}
-
-	// Validates the non-enumerable raw packed cache carrier attached by `GraphicsForward.#save`.
-	static #readPackedCache(state: object):
-		| {
-				readonly layout: 'contiguous'
-				readonly format: CacheFormat
-				readonly rows: number
-				readonly layers: number
-				readonly span: number
-				readonly stride: number
-				readonly buffer: ArrayBuffer
-		  }
-		| undefined {
-		const raw: unknown = Reflect.get(state, Backbone.#packedCache)
-		if (!isRecord(raw)) return undefined
-		const { layout, format, rows, layers, span, stride, buffer } = raw
-		if (
-			layout !== 'contiguous' ||
-			!isCacheFormat(format) ||
-			!isNonNegativeInteger(rows) ||
-			!isPositiveInteger(layers) ||
-			!isPositiveInteger(span) ||
-			!isPositiveInteger(stride) ||
-			!isArrayBuffer(buffer) ||
-			buffer.byteLength !== layers * 2 * rows * stride
-		) {
-			return undefined
-		}
-		return { layout, format, rows, layers, span, stride, buffer }
 	}
 
 	// Copies one page of raw packed rows directly from a contiguous cache carrier.
@@ -2397,99 +2364,6 @@ export class Backbone implements BackboneInterface {
 			)
 		}
 		return target
-	}
-
-	// Creates a `CacheState` backed by packed pages without unpacking to Float32 until read.
-	static #createLazyPackedState(
-		rows: number,
-		format: CacheFormat,
-		layers: number,
-		span: number,
-		stride: number,
-		pages: ReadonlyArray<Uint8Array<ArrayBuffer>>,
-		delta: DeltaState | undefined,
-	): CacheState {
-		const packed = Object.freeze({
-			layout: 'pages' as const,
-			format,
-			rows,
-			layers,
-			span,
-			stride,
-			pages,
-		})
-		return Object.defineProperty(
-			{
-				rows,
-				get keys(): readonly Float32Array[] {
-					return Backbone.#materializePages(this, packed)[0]
-				},
-				get values(): readonly Float32Array[] {
-					return Backbone.#materializePages(this, packed)[1]
-				},
-				...(delta === undefined ? {} : { delta }),
-			},
-			Backbone.#packedCache,
-			{
-				value: packed,
-				enumerable: false,
-				writable: false,
-				configurable: false,
-			},
-		)
-	}
-
-	// Lazily materializes and memoizes Float32 key/value views over packed cache pages.
-	static #materializePages(
-		owner: object,
-		packed: {
-			readonly format: CacheFormat
-			readonly rows: number
-			readonly layers: number
-			readonly span: number
-			readonly stride: number
-			readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
-		},
-	): readonly [keys: readonly Float32Array[], values: readonly Float32Array[]] {
-		const cached = Backbone.#unpacked.get(owner)
-		if (cached !== undefined) return cached
-		const keys = Array.from(
-			{ length: packed.layers },
-			() => new Float32Array(packed.rows * packed.span),
-		)
-		const values = Array.from(
-			{ length: packed.layers },
-			() => new Float32Array(packed.rows * packed.span),
-		)
-		for (let page = 0; page < packed.pages.length; page += 1) {
-			const bytes = packed.pages[page]
-			if (bytes === undefined) continue
-			const block = Math.min(BATCH_BLOCK, packed.rows - page * BATCH_BLOCK)
-			const buffer =
-				bytes.byteOffset === 0 && bytes.buffer.byteLength === bytes.byteLength
-					? bytes.buffer
-					: bytes.slice().buffer
-			const source = {
-				id: page,
-				format: packed.format,
-				block,
-				buffer,
-				stride: packed.stride,
-			}
-			for (let rank = 0; rank < packed.layers; rank += 1) {
-				const key = keys[rank]
-				const value = values[rank]
-				if (key === undefined || value === undefined) continue
-				for (let inPage = 0; inPage < block; inPage += 1) {
-					const offset = (page * BATCH_BLOCK + inPage) * packed.span
-					readCacheRow(source, rank, false, inPage, key, offset, packed.span)
-					readCacheRow(source, rank, true, inPage, value, offset, packed.span)
-				}
-			}
-		}
-		const result = [keys, values] as const
-		Backbone.#unpacked.set(owner, result)
-		return result
 	}
 
 	// Builds the canonical Cache Bag key for `(adapter, scale, patch)`, normalizing `scale === 0`.
@@ -2668,15 +2542,17 @@ export class Backbone implements BackboneInterface {
 		const state: CacheState =
 			eagerly !== undefined
 				? { rows, keys: eagerly[0], values: eagerly[1], ...(delta === undefined ? {} : { delta }) }
-				: Backbone.#createLazyPackedState(
+				: createLazyPackedCacheState({
+						packed: true,
+						layout: 'pages',
+						format: snapshot.format,
 						rows,
-						snapshot.format,
-						attention,
+						layers: attention,
 						span,
-						computeCacheRowBytes(span, snapshot.format),
-						snapshot.pages,
-						delta,
-					)
+						stride: computeCacheRowBytes(span, snapshot.format),
+						pages: snapshot.pages,
+						...(delta === undefined ? {} : { delta }),
+					})
 		this.#cached = []
 		this.#settled = []
 		this.#state = undefined
