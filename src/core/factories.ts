@@ -106,6 +106,7 @@ import {
 	MEMORY_PAGE,
 	PEER_SLOTS,
 	PIECE_LIMIT,
+	SHA256_LIMIT,
 	SHA256_PIECE,
 	SHA256_START,
 	THREAD_FAULT_LIMIT,
@@ -185,6 +186,7 @@ import {
 	resolveGraphicsDevice,
 	resolveThreadTimeout,
 	verifyGraphicsStartup,
+	streamWeights,
 	writeWeights,
 } from './helpers.js'
 import { servePeer } from './handlers.js'
@@ -399,8 +401,9 @@ export function createThreadDeadline(
  * is `true` with the `ARGUMENT` code, and a shared memory on a host that withholds
  * `SharedArrayBuffer` with the `HOST` code.
  *
- * The file loads whole at every size and digests through `digestBytes`, and the adapter and patch
- * bindings are checked against that digest before the executor starts. The memory holds every
+ * A file of fewer than `SHA256_LIMIT` bytes loads whole and digests through `digestBytes`. A longer
+ * one loads through `streamWeights`, so the load never holds the file beside the memory it fills. The
+ * adapter and patch bindings are checked against the digest before the executor starts. The memory holds every
  * block, so one backbone embeds at every depth from 1 to `architecture.layers`. Rejects with the
  * `ARGUMENT` code for a `limit` or `slots` that is not a positive integer or whose memory exceeds
  * one WebAssembly memory of `KERNEL_PAGES` pages, or a `prefixes` that is not a non-negative
@@ -563,18 +566,20 @@ export async function createBackbone(
 	const piece = Math.min(PIECE_LIMIT, 2 ** Math.max(0, Math.ceil(Math.log2(size / LOAD_PIECES))))
 	const pieces: ReadonlyArray<readonly [number, number]> =
 		size === 0 ? [[0, 0]] : computePieces(0, size, piece)
-	const bytes = new Uint8Array(size)
-	for (let index = 0; index < pieces.length; index += 1) {
-		const [offset, length] = pieces[index] ?? [0, 0]
+	const streamed = size >= SHA256_LIMIT
+	const bytes = new Uint8Array(streamed ? 0 : size)
+	for (const [offset, length] of streamed ? [] : pieces) {
 		bytes.set(await source.read(offset, length, signal), offset)
 		emitter.emit('load', offset + length, size)
 	}
-	const digest = await digestBytes(bytes)
+	const whole = streamed ? undefined : await digestBytes(bytes)
 	checkSignal(signal, 'The backbone load')
-	const header = readGGUFHeader(bytes)
+	const header = streamed ? await readGGUF(source, signal) : readGGUFHeader(bytes)
 	const architecture = readArchitecture(header.metadata)
-	if (adapter !== undefined) checkAdapterBinding(adapter, architecture, digest)
-	if (patch !== undefined) checkSectionBinding(patch, architecture, digest)
+	if (whole !== undefined) {
+		if (adapter !== undefined) checkAdapterBinding(adapter, architecture, whole)
+		if (patch !== undefined) checkSectionBinding(patch, architecture, whole)
+	}
 	const { family, layers } = architecture
 	const tokenizer = createTokenizer(header.metadata)
 	const count = computeTensorCount(architecture, true)
@@ -606,7 +611,22 @@ export async function createBackbone(
 		)
 	}
 	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared })
-	writeWeights(memory, bytes, header, weights)
+	if (whole !== undefined) writeWeights(memory, bytes, header, weights)
+	const digest =
+		whole ??
+		(await streamWeights({
+			source,
+			pieces,
+			header,
+			weights,
+			memory,
+			progress: (loaded) => emitter.emit('load', loaded, size),
+			...pickDefined({ signal }),
+		}))
+	if (whole === undefined) {
+		if (adapter !== undefined) checkAdapterBinding(adapter, architecture, digest)
+		if (patch !== undefined) checkSectionBinding(patch, architecture, digest)
+	}
 	const module = compileKernel(strict, shared)
 	const context: ExecutorContext = {
 		memory,

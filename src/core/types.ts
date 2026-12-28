@@ -1276,6 +1276,48 @@ export interface DeltaLayout {
 export type BlockLayout = AttentionLayout | DeltaLayout
 
 /**
+ * Locates one tensor of a base file in the kernel memory, in the format its run keeps.
+ *
+ * @example
+ * ```ts
+ * const placements: readonly WeightPlacement[] = listWeightPlacements(header, weights)
+ * ```
+ */
+export interface WeightPlacement {
+	/** Holds the tensor's record in the file's header. */
+	readonly tensor: GGUFTensor
+	/** Holds the format the memory keeps the tensor in. */
+	readonly format: WeightFormat
+	/** Holds the byte offset of the tensor's first row in the memory. */
+	readonly offset: number
+}
+
+/**
+ * Holds what `streamWeights` reads a base file's weights from and writes them into.
+ *
+ * @example
+ * ```ts
+ * const input: WeightStreamInput = { source, pieces, header, weights, memory }
+ * ```
+ */
+export interface WeightStreamInput {
+	/** Reads the base file. */
+	readonly source: ByteSourceInterface
+	/** Lists the file's ranges to read, in file order, which cover it from its first byte to its last. */
+	readonly pieces: ReadonlyArray<readonly [offset: number, length: number]>
+	/** Holds the file's header. */
+	readonly header: GGUFHeader
+	/** Holds where the weights go. */
+	readonly weights: WeightLayout
+	/** Holds the kernel memory, at least `weights.length` bytes long. */
+	readonly memory: WebAssembly.Memory
+	/** Aborts the reads. */
+	readonly signal?: AbortSignal
+	/** Receives the count of bytes read after each piece. */
+	readonly progress?: (loaded: number) => void
+}
+
+/**
  * Locates every weight of a base in the kernel memory, from the byte where `MemoryLayout` begins the
  * weights.
  *

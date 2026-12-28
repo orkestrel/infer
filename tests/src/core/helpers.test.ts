@@ -112,6 +112,7 @@ import {
 	finishSHA256,
 	PIECE_LIMIT,
 	SHA256_START,
+	absorbSHA256,
 	updateSHA256,
 	checkCount,
 	buildByteTable,
@@ -373,6 +374,7 @@ import {
 	checkForward,
 	checkHeadWeights,
 	digestBytes,
+	streamWeights,
 	computeMemoryLayout,
 	Kernel,
 	buildChatMessages,
@@ -7925,6 +7927,71 @@ describe('forward helpers', () => {
 		})
 	})
 
+	it('streams the mixed fixture and a tied qwen35 base into the memory and digest a whole load gives, whatever the length of a piece', async () => {
+		for (const base of [buildCompressedBase().compressed, buildTinyBase()]) {
+			const header = readGGUFHeader(base)
+			const weights = computeWeightLayout(readArchitecture(header.metadata), 4, header.tensors)
+			const pages = Math.ceil(weights.length / MEMORY_PAGE)
+			const whole = new WebAssembly.Memory({ initial: pages, maximum: pages })
+			writeWeights(whole, base, header, weights)
+			const digest = await digestBytes(base)
+			for (const length of [997, 65_536, base.length]) {
+				const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+				const loaded: number[] = []
+				const pieces = computePieces(0, base.length, length)
+				expect(
+					await streamWeights({
+						source: new MemorySource(base),
+						pieces,
+						header,
+						weights,
+						memory,
+						progress: (count) => loaded.push(count),
+					}),
+				).toBe(digest)
+				expect(matchesElements(new Uint8Array(memory.buffer), new Uint8Array(whole.buffer))).toBe(
+					true,
+				)
+				expect(loaded).toStrictEqual(pieces.map(([offset, size]) => offset + size))
+			}
+		}
+	})
+
+	it('stops a streamed load at its signal, and at a tensor two pieces share whose scale is not finite', async () => {
+		const { compressed } = buildCompressedBase()
+		const header = readGGUFHeader(compressed)
+		const weights = computeWeightLayout(readArchitecture(header.metadata), 4, header.tensors)
+		const pages = Math.ceil(weights.length / MEMORY_PAGE)
+		const memory = new WebAssembly.Memory({ initial: pages, maximum: pages })
+		const pieces = computePieces(0, compressed.length, 997)
+		const controller = new AbortController()
+		const loaded: number[] = []
+		await expect(
+			streamWeights({
+				source: new MemorySource(compressed),
+				pieces,
+				header,
+				weights,
+				memory,
+				signal: controller.signal,
+				progress: (count) => {
+					loaded.push(count)
+					controller.abort()
+				},
+			}),
+		).rejects.toMatchObject({ code: 'ABORT' })
+		expect(loaded).toStrictEqual([997])
+		const tensor = requireValue(
+			header.tensors.find((entry) => entry.name === 'token_embd.weight'),
+			'the embedding tensor',
+		)
+		const broken = Uint8Array.from(compressed)
+		broken.set([0x00, 0x7c], header.offset + tensor.offset + 34)
+		await expect(
+			streamWeights({ source: new MemorySource(broken), pieces, header, weights, memory }),
+		).rejects.toMatchObject({ code: 'FORMAT', context: { format: 'Q8_0', offset: 34 } })
+	})
+
 	it('refuses to load a mixed file whose quantized matrix holds a non-finite scale, one matrix of each format', async () => {
 		const { compressed } = buildCompressedBase()
 		const header = readGGUFHeader(compressed)
@@ -12514,6 +12581,14 @@ describe('updateSHA256', () => {
 		expect(
 			bytes.reduce((state, byte) => updateSHA256(state, Uint8Array.of(byte)), SHA256_START),
 		).toStrictEqual(whole)
+	})
+
+	it('gives the same state through absorbSHA256, from any state before it', async () => {
+		const bytes = Uint8Array.from(drawIntegers(seededRandom(13), 300, 0, 255))
+		const first = await absorbSHA256(SHA256_START, bytes.subarray(0, 90))
+		expect(await absorbSHA256(first, bytes.subarray(90))).toStrictEqual(
+			updateSHA256(SHA256_START, bytes),
+		)
 	})
 
 	it('returns a state that keeps its tail when the caller refills a reused Node Buffer', async () => {

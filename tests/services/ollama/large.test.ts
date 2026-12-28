@@ -20,8 +20,8 @@ import { STUDY_QWEN4B_FILE } from '../../setupStudy.js'
 // These proofs read Ollama's `qwen3.5:4b-q4_K_M` blob, 2,648,593,216 bytes, saved git-ignored as
 // tmp/ref/qwen35-4b/model.gguf and named by its SHA-256 in `STUDY_QWEN4B_FILE.blob`. The load is the
 // readiness check: a missing or changed file fails `beforeAll` loudly. The file passes 2^31 bytes,
-// so the load reads it in pieces through `FileSource` and digests it on `digestBytes`'s host-free
-// path. Each step's duration goes to standard output as one JSON line.
+// so the load reads it through `FileSource` piece by piece and writes and digests each piece as
+// `streamWeights` does. Each step's duration goes to standard output as one JSON line.
 describe('createBackbone over a file past 2 GiB', () => {
 	const read: {
 		backbone?: BackboneInterface

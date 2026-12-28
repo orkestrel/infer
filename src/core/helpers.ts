@@ -215,6 +215,8 @@ import type {
 	VisionProgram,
 	WeightFormat,
 	WeightLayout,
+	WeightPlacement,
+	WeightStreamInput,
 	GoObject,
 	GoValue,
 	ToolScan,
@@ -22416,7 +22418,37 @@ export function writeWeights(
 	header: GGUFHeader,
 	weights: WeightLayout,
 ): void {
-	const target = new Uint8Array(memory.buffer)
+	for (const placement of listWeightPlacements(header, weights)) {
+		const start = header.offset + placement.tensor.offset
+		writePlacement(
+			memory,
+			bytes.subarray(start, start + computeTensorBytes(placement.tensor)),
+			placement,
+		)
+	}
+}
+
+/**
+ * Lists where a weight layout places each tensor it reads from a base file, a fused matrix's members
+ * in the order its runs hold them.
+ *
+ * @remarks
+ * The layout must come from `computeWeightLayout` over the same header. A tensor the layout places
+ * and the header lacks is refused with the `FORMAT` code.
+ *
+ * @param header - The file's header
+ * @param weights - Where the weights go
+ * @returns One placement for each tensor the layout reads
+ *
+ * @example
+ * ```ts
+ * listWeightPlacements(header, weights)[0]?.tensor.name // 'token_embd.weight'
+ * ```
+ */
+export function listWeightPlacements(
+	header: GGUFHeader,
+	weights: WeightLayout,
+): readonly WeightPlacement[] {
 	const named = new Map(header.tensors.map((tensor) => [tensor.name, tensor]))
 	const tables = BLOCK_TENSORS[readFamily(header.metadata)]
 	const embeddingGroup: ReadonlyArray<
@@ -22440,7 +22472,7 @@ export function writeWeights(
 			[['output_norm.weight'], [{ offset: weights.norm, format: 'F32', rows: 1 }]],
 			...(weights.output === undefined ? [] : [[['output.weight'], [weights.output]] as const]),
 		]
-	for (const [names, runs] of groups) {
+	return groups.flatMap(([names, runs]) => {
 		const members = names.map((name) => {
 			const tensor = named.get(name)
 			if (tensor === undefined) {
@@ -22452,7 +22484,7 @@ export function writeWeights(
 			return tensor
 		})
 		const columns = members[0]?.dimensions[0] ?? 1
-		for (const [index, tensor] of members.entries()) {
+		return members.map((tensor, index) => {
 			const row = members
 				.slice(0, index)
 				.reduce((sum, member) => sum + (member.dimensions[1] ?? 1), 0)
@@ -22463,33 +22495,107 @@ export function writeWeights(
 			const start = runs.slice(0, first).reduce((sum, prior) => sum + prior.rows, 0)
 			const { elements, bytes: size } = GGUF_BLOCKS[run.format]
 			const offset = run.offset + ((row - start) * columns * size) / elements
-			const source = bytes.subarray(
-				header.offset + tensor.offset,
-				header.offset + tensor.offset + computeTensorBytes(tensor),
-			)
-			// A block copied as stored is never decoded, so each block scale is read for its refusal here.
-			const scales =
-				run.format !== tensor.format
-					? []
-					: tensor.format === 'Q4_K'
-						? [0, 2]
-						: tensor.format === 'Q6_K'
-							? [208]
-							: tensor.format === 'Q8_0' || tensor.format === 'Q5_0'
-								? [0]
-								: []
-			const view = new DataView(source.buffer, source.byteOffset, source.byteLength)
-			for (let block = 0; scales.length > 0 && block < source.length / size; block += 1) {
-				for (const at of scales) readBlockScale(view, block * size + at, tensor.format)
-			}
-			target.set(
-				run.format === tensor.format
-					? source
-					: new Uint8Array(widenTensor(source, tensor.format).buffer),
-				offset,
-			)
-		}
+			return { tensor, format: run.format, offset }
+		})
+	})
+}
+
+/**
+ * Writes one tensor of a base file into the kernel memory at its placement: its stored bytes where
+ * the memory keeps the file's format, and 32-bit floats otherwise.
+ *
+ * @remarks
+ * A copied block whose scale is infinite or NaN is refused with the `FORMAT` code, as
+ * `readBlockScale` reads it.
+ *
+ * @param memory - The kernel memory
+ * @param bytes - The tensor's bytes, as the file stores them
+ * @param placement - Where the tensor goes
+ *
+ * @example
+ * ```ts
+ * writePlacement(memory, bytes.subarray(start, start + computeTensorBytes(tensor)), placement)
+ * ```
+ */
+export function writePlacement(
+	memory: WebAssembly.Memory,
+	bytes: Uint8Array,
+	placement: WeightPlacement,
+): void {
+	const { format, offset, tensor } = placement
+	const { bytes: size } = GGUF_BLOCKS[format]
+	// A block copied as stored is never decoded, so each block scale is read for its refusal here.
+	const scales =
+		format !== tensor.format
+			? []
+			: tensor.format === 'Q4_K'
+				? [0, 2]
+				: tensor.format === 'Q6_K'
+					? [208]
+					: tensor.format === 'Q8_0' || tensor.format === 'Q5_0'
+						? [0]
+						: []
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	for (let block = 0; scales.length > 0 && block < bytes.length / size; block += 1) {
+		for (const at of scales) readBlockScale(view, block * size + at, tensor.format)
 	}
+	new Uint8Array(memory.buffer).set(
+		format === tensor.format ? bytes : new Uint8Array(widenTensor(bytes, tensor.format).buffer),
+		offset,
+	)
+}
+
+/**
+ * Reads a base file piece by piece, writes its weights into the kernel memory as `writeWeights`
+ * writes them, and digests every byte of it.
+ *
+ * @remarks
+ * It never holds the whole file: it reads each piece in steps of at most `SHA256_PIECE` bytes, and
+ * beside the memory it holds one step, and the bytes read so far of a tensor that two steps share. The digest covers the file as `digestBytes` covers it, through
+ * `updateSHA256` on any host. Rejects as the source's `read` rejects, with the `ABORT` code when the
+ * signal aborts, and as `writeWeights` throws; the memory then holds a part of the weights.
+ *
+ * @param input - The source, its pieces, and the memory with the layout of its weights
+ * @returns The digest of the file
+ *
+ * @example
+ * ```ts
+ * const pieces = computePieces(0, source.size, 2 ** 28)
+ * const digest = await streamWeights({ source, pieces, header, weights, memory })
+ * ```
+ */
+export async function streamWeights(input: WeightStreamInput): Promise<Digest> {
+	const { header, memory, pieces, progress, signal, source, weights } = input
+	const placements = listWeightPlacements(header, weights)
+	const held = new Map<string, Uint8Array>()
+	const steps = pieces.flatMap(([offset, length]) => computePieces(offset, length, SHA256_PIECE))
+	const ends = new Set(pieces.map(([offset, length]) => offset + length))
+	let state = SHA256_START
+	for (let index = 0; index < steps.length; index += 1) {
+		const [offset, length] = steps[index] ?? [0, 0]
+		const piece = await source.read(offset, length, signal)
+		for (const placement of placements) {
+			const { tensor } = placement
+			const size = computeTensorBytes(tensor)
+			// The tensor's first byte, counted from the piece's first.
+			const start = header.offset + tensor.offset - offset
+			if (start + size <= 0 || start >= length) continue
+			if (start >= 0 && start + size <= length) {
+				writePlacement(memory, piece.subarray(start, start + size), placement)
+				continue
+			}
+			const whole = held.get(tensor.name) ?? new Uint8Array(size)
+			whole.set(piece.subarray(Math.max(0, start), start + size), Math.max(0, -start))
+			held.set(tensor.name, whole)
+			if (start + size > length) continue
+			writePlacement(memory, whole, placement)
+			held.delete(tensor.name)
+		}
+		state = await absorbSHA256(state, piece)
+		checkSignal(signal, 'The weights load')
+		if (ends.has(offset + length)) progress?.(offset + length)
+	}
+	return finishSHA256(state)
 }
 
 /**
@@ -24518,6 +24624,30 @@ export function finishSHA256(state: SHA256State): Digest {
 }
 
 /**
+ * Absorbs bytes into a SHA-256 computation as `updateSHA256` does, in pieces of `SHA256_PIECE`
+ * bytes, yielding to the event loop through `yieldTurn` before each.
+ *
+ * @param state - The state so far, `SHA256_START` for the first bytes
+ * @param bytes - The bytes that follow
+ * @returns The state after them
+ *
+ * @example
+ * ```ts
+ * finishSHA256(await absorbSHA256(SHA256_START, bytes))
+ * ```
+ */
+export async function absorbSHA256(state: SHA256State, bytes: Uint8Array): Promise<SHA256State> {
+	return computePieces(0, bytes.length, SHA256_PIECE).reduce<Promise<SHA256State>>(
+		async (pending, [start, length]) => {
+			const previous = await pending
+			await yieldTurn()
+			return updateSHA256(previous, bytes.subarray(start, start + length))
+		},
+		Promise.resolve(state),
+	)
+}
+
+/**
  * Computes the SHA-256 digest of bytes, as lowercase hexadecimal.
  *
  * @remarks
@@ -24536,17 +24666,7 @@ export function finishSHA256(state: SHA256State): Digest {
  * ```
  */
 export async function digestBytes(bytes: Uint8Array<ArrayBuffer>): Promise<Digest> {
-	if (bytes.length >= SHA256_LIMIT) {
-		const state = await computePieces(0, bytes.length, SHA256_PIECE).reduce<Promise<SHA256State>>(
-			async (pending, [start, length]) => {
-				const previous = await pending
-				await yieldTurn()
-				return updateSHA256(previous, bytes.subarray(start, start + length))
-			},
-			Promise.resolve(SHA256_START),
-		)
-		return finishSHA256(state)
-	}
+	if (bytes.length >= SHA256_LIMIT) return finishSHA256(await absorbSHA256(SHA256_START, bytes))
 	if (typeof crypto !== 'object' || typeof crypto.subtle !== 'object') {
 		throw new InferError(
 			'Digests need crypto.subtle, which this host withholds; a page must be a secure context.',
