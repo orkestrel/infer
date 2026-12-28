@@ -4422,7 +4422,7 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 			tileInputs[at] = value;
 		}
 		workgroupBarrier();
-		var partial: array<vec4<f32>, 4>;
+		var partial = array<vec4<f32>, 4>();
 		for (var lane = 0u; lane < 32u; lane += 1u) {
 			let wide = lane * 64u + rowGroup * 4u;
 			let deep = lane * 64u + activationGroup * 4u;
@@ -4516,7 +4516,7 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 		tileInputs[(kBase + 6u) * 64u + loader] = a1.z;
 		tileInputs[(kBase + 7u) * 64u + loader] = a1.w;
 		workgroupBarrier();
-		var partial: array<vec4<f32>, 4>;
+		var partial = array<vec4<f32>, 4>();
 		for (var lane = 0u; lane < 32u; lane += 1u) {
 			let wide = lane * 64u + rowGroup * 4u;
 			let deep = lane * 64u + activationGroup * 4u;
@@ -7715,7 +7715,7 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 		tileInputs[(kBase + 6u) * 64u + loader] = a1.z;
 		tileInputs[(kBase + 7u) * 64u + loader] = a1.w;
 		workgroupBarrier();
-		var partial: array<vec4<f32>, 4>;
+		var partial = array<vec4<f32>, 4>();
 		for (var lane = 0u; lane < 32u; lane += 1u) {
 			let wide = lane * 64u + rowGroup * 4u;
 			let deep = lane * 64u + activationGroup * 4u;
@@ -7805,7 +7805,7 @@ fn tile(invocation: Invocation, dispatch: Dispatch) {
 		tileInputs[(kBase + 6u) * 64u + loader] = a1.z;
 		tileInputs[(kBase + 7u) * 64u + loader] = a1.w;
 		workgroupBarrier();
-		var partial: array<vec4<f32>, 4>;
+		var partial = array<vec4<f32>, 4>();
 		for (var lane = 0u; lane < 32u; lane += 1u) {
 			let wide = lane * 64u + rowGroup * 4u;
 			let deep = lane * 64u + activationGroup * 4u;
@@ -9418,7 +9418,9 @@ fn warpSum32(invocation: Invocation, dispatch: Dispatch, val: f32) -> f32 {
 		warpRed[base] = s;
 	}
 	workgroupBarrier();
-	return warpRed[warp * 32u];
+	let total = warpRed[warp * 32u];
+	workgroupBarrier();
+	return total;
 }
 `,
 		variants: [
@@ -9445,7 +9447,9 @@ fn warpSum32(invocation: Invocation, dispatch: Dispatch, val: f32) -> f32 {
 		warpRed[base] = s;
 	}
 	workgroupBarrier();
-	return warpRed[warp * 32u];
+	let total = warpRed[warp * 32u];
+	workgroupBarrier();
+	return total;
 }
 `,
 			},
@@ -14658,10 +14662,10 @@ export const FORWARD_PROGRAMS: {
 		var runningPeak1 = -3.4028234663852886e38;
 		var runningPeak2 = -3.4028234663852886e38;
 		var runningPeak3 = -3.4028234663852886e38;
-		var sums0: array<f32, 8>;
-		var sums1: array<f32, 8>;
-		var sums2: array<f32, 8>;
-		var sums3: array<f32, 8>;
+		var sums0 = array<f32, 8>();
+		var sums1 = array<f32, 8>();
+		var sums2 = array<f32, 8>();
+		var sums3 = array<f32, 8>();
 		var mass0 = 0.0;
 		var mass1 = 0.0;
 		var mass2 = 0.0;
@@ -14882,10 +14886,10 @@ var<workgroup> kvTile: array<f32, 1040>;
 		var runningPeak1 = -3.4028234663852886e38;
 		var runningPeak2 = -3.4028234663852886e38;
 		var runningPeak3 = -3.4028234663852886e38;
-		var sums0: array<f32, 8>;
-		var sums1: array<f32, 8>;
-		var sums2: array<f32, 8>;
-		var sums3: array<f32, 8>;
+		var sums0 = array<f32, 8>();
+		var sums1 = array<f32, 8>();
+		var sums2 = array<f32, 8>();
+		var sums3 = array<f32, 8>();
 		var mass0 = 0.0;
 		var mass1 = 0.0;
 		var mass2 = 0.0;
@@ -15181,10 +15185,10 @@ var<workgroup> kvTile: array<f32, 1040>;
 		var runningPeak1 = -3.4028234663852886e38;
 		var runningPeak2 = -3.4028234663852886e38;
 		var runningPeak3 = -3.4028234663852886e38;
-		var sums0: array<f32, 8>;
-		var sums1: array<f32, 8>;
-		var sums2: array<f32, 8>;
-		var sums3: array<f32, 8>;
+		var sums0 = array<f32, 8>();
+		var sums1 = array<f32, 8>();
+		var sums2 = array<f32, 8>();
+		var sums3 = array<f32, 8>();
 		var mass0 = 0.0;
 		var mass1 = 0.0;
 		var mass2 = 0.0;
@@ -15416,10 +15420,10 @@ var<workgroup> kvTile: array<f32, 1040>;
 		var runningPeak1 = -3.4028234663852886e38;
 		var runningPeak2 = -3.4028234663852886e38;
 		var runningPeak3 = -3.4028234663852886e38;
-		var sums0: array<vec2<f32>, 4>;
-		var sums1: array<vec2<f32>, 4>;
-		var sums2: array<vec2<f32>, 4>;
-		var sums3: array<vec2<f32>, 4>;
+		var sums0 = array<vec2<f32>, 4>();
+		var sums1 = array<vec2<f32>, 4>();
+		var sums2 = array<vec2<f32>, 4>();
+		var sums3 = array<vec2<f32>, 4>();
 		var mass0 = 0.0;
 		var mass1 = 0.0;
 		var mass2 = 0.0;

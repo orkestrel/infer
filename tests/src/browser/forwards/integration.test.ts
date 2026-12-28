@@ -2690,6 +2690,41 @@ describe('GraphicsForward', { timeout: 120_000 }, () => {
 		},
 	)
 
+	it.each([
+		['Llama', buildTinyBase],
+		['hybrid', buildTinyHybridBase],
+	] as const)(
+		'steps the tiny %s base one row at a time on the fast entries within 1e-3 of the strict forward',
+		async (_name, build) => {
+			const bytes = build()
+			const strictOptions = await createBackboneOptions(bytes, 32)
+			const fastOptions = await createBackboneOptions(bytes, 32)
+			await Promise.all([strictOptions.executor.destroy(), fastOptions.executor.destroy()])
+			const { device } = await openPassDevice()
+			const strictForward = new GraphicsForward(device, {
+				context: strictOptions.context,
+				weights: strictOptions.weights,
+			})
+			const fastForward = new GraphicsForward(device, {
+				context: { ...fastOptions.context, strict: false },
+				weights: fastOptions.weights,
+			})
+			onTestFinished(async () => {
+				await Promise.all([strictForward.destroy(), fastForward.destroy()])
+				device.destroy()
+			})
+			// A one-row step reads its positions eight at a time, so past 8 it reduces more than once.
+			for (const past of [0, 12, 13, 14, 20, 21]) {
+				const sequence = Array.from({ length: past + (past === 0 ? 12 : 1) }, (_, at) => at % 7)
+				const request = { sequence, past, check: stageNothing }
+				const strict = await strictForward.predict(request)
+				const fast = await fastForward.predict(request)
+				const scale = Math.max(1, ...Array.from(strict, Math.abs))
+				expect(compareVectors(strict, fast).maxDiff).toBeLessThan(1e-3 * scale)
+			}
+		},
+	)
+
 	// A fast forward over 32 rows and over 20 rows routes its Q4_K gate and up pair and its Q6_K down
 	// stack through `expertBucket` and the `tile32` entries, the 20 rows leaving a tile of 8 items
 	// short of 32, and a one-row step after them runs the same stacks on the `fast` entries; each is
