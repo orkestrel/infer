@@ -16664,6 +16664,9 @@ describe('readAdapter', () => {
 			expect(parsed.pairs[0]?.target).toBe('attn_q')
 			expect(parsed.pairs[1]?.target).toBe('ffn_down')
 			expect(parsed.pairs[0]?.down).toBeInstanceOf(Float32Array)
+			expect(parsed.pairs[0]?.down.buffer).toBe(parsed.pairs[0]?.up.buffer)
+			expect(parsed.pairs[0]?.down.buffer).toBe(parsed.pairs[1]?.down.buffer)
+			expect(parsed.pairs[1]?.down.buffer).toBe(parsed.pairs[1]?.up.buffer)
 		},
 	)
 
@@ -19083,7 +19086,7 @@ describe('granitemoe MoE helpers', () => {
 describe('DOM-free WebGPU helpers and constants', () => {
 	it('reads device limits, resolves required limits and features, and exposes graphics constants', async () => {
 		expect(FORWARD_CHUNK).toBe(320)
-		expect(FORWARD_TAPER).toBe(1280)
+		expect(FORWARD_TAPER).toBe(4096)
 		expect(BACKWARD_LIMITS.uniformCapacity).toBe(16_384)
 		expect(BACKWARD_LIMITS.headLimit).toBe(512)
 		expect(BACKWARD_LIMITS.scalarBytes).toBe(12)

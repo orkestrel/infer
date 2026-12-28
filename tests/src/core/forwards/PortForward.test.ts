@@ -2,7 +2,10 @@ import type { BatchPage, DeltaState, RotaryPosition, SamplerOptions, SelectResul
 import { invokeUnchecked, requireValue } from '@orkestrel/test'
 import {
 	Adapter,
+	adapterToOptions,
+	BATCH_BLOCK,
 	biasLogits,
+	buildAdapterSum,
 	compileKernel,
 	computeCachePageBytes,
 	computeCacheRowBytes,
@@ -15,9 +18,11 @@ import {
 	InferError,
 	isForwardRequest,
 	isInferError,
+	isPackedCacheWire,
 	KernelForward,
 	penalizeLogits,
 	PortForward,
+	readPackedCache,
 	resolveSelectAdjustment,
 	Sampler,
 	Section,
@@ -28,6 +33,7 @@ import {
 	buildSectionEntry,
 	buildTinyBase,
 	buildTinyHybridBase,
+	createRecordingPort,
 	createRoundOptions,
 	SELECT_PENALTY_CASES,
 	stageNothing,
@@ -1319,5 +1325,451 @@ describe('PortForward', () => {
 		expect(await settled).toBe('DESTROYED')
 		await closing
 		expect(events).toStrictEqual(['settled', 'workerDestroy'])
+	})
+
+	it('preserves lazy packed Q8_0 cache carriers across save and load without touching keys or values getters', async () => {
+		const options = await createRoundOptions(BASE, 16)
+		onTestFinished(() => options.executor.destroy())
+		const { architecture } = options.context
+		const rows = 4
+		const span = architecture.groups * architecture.head
+		const layers = architecture.layers
+		const stride = computeCacheRowBytes(span, 'Q8_0')
+		const rawBytes = new Uint8Array(layers * 2 * rows * stride)
+		for (let i = 0; i < rawBytes.length; i += 1) rawBytes[i] = (i * 37) & 0xff
+		const receivedLoad: unknown[] = []
+		const stubLoaded = { count: 0 }
+		const mockA = new MessageChannel()
+		onTestFinished(() => mockA.port1.close())
+		onTestFinished(() => mockA.port2.close())
+		mockA.port1.addEventListener('message', (event) => {
+			if (!isForwardRequest(event.data)) return
+			if (event.data.command === 'save') {
+				const buf = rawBytes.buffer.slice(0)
+				mockA.port1.postMessage(
+					{
+						id: event.data.id,
+						outcome: 'value',
+						value: {
+							packed: true,
+							layout: 'contiguous',
+							format: 'Q8_0',
+							rows,
+							layers,
+							span,
+							stride,
+							buffer: buf,
+						},
+					},
+					[buf],
+				)
+				return
+			}
+			if (event.data.command === 'load') {
+				stubLoaded.count += 1
+				receivedLoad.push(event.data.input)
+				mockA.port1.postMessage({ id: event.data.id, outcome: 'value' })
+			}
+		})
+		mockA.port1.start()
+		const portForward = new PortForward({ port: mockA.port2, context: options.context })
+		const saved = await portForward.save({ rows })
+		const observedReads = { count: 0 }
+		const observed = new Proxy(saved, {
+			get(target, prop) {
+				if (prop === 'keys' || prop === 'values') observedReads.count += 1
+				return Reflect.get(target, prop, target)
+			},
+		})
+		await portForward.load({ state: observed })
+		expect(stubLoaded.count).toBe(1)
+		expect(observedReads.count).toBe(0)
+		expect(receivedLoad[0]).toMatchObject({
+			state: {
+				packed: true,
+				layout: 'contiguous',
+				format: 'Q8_0',
+				rows,
+				layers,
+				span,
+				stride,
+			},
+		})
+		// Caller buffer stays intact after load (copied, never detached).
+		const savedCarrier = Reflect.get(saved, Symbol.for('@orkestrel/infer:packedCache'))
+		expect(savedCarrier?.buffer?.byteLength).toBe(rawBytes.byteLength)
+	})
+
+	it('reuses pooled adapters by digest with zero weight transfer on A -> B -> A and preserves worker batch caches when bindings > 1', async () => {
+		const options = await createRoundOptions(BASE, 16)
+		onTestFinished(() => options.executor.destroy())
+		const { architecture, limit, strict } = options.context
+		const bytes = new Uint8Array(options.context.memory.buffer.slice(0, options.weights.length))
+		const module = requireValue(compileKernel(strict, false))
+		const context = { ...options.context, module }
+		const adapterA = new Adapter({
+			digest: 'a'.repeat(64),
+			family: architecture.family,
+			alpha: 4,
+			pairs: [buildAdapterPair(architecture, 0, 'attn_q')],
+		})
+		const adapterB = new Adapter({
+			digest: 'b'.repeat(64),
+			family: architecture.family,
+			alpha: 4,
+			pairs: [buildAdapterPair(architecture, 0, 'attn_k')],
+		})
+		const { port1, port2 } = new MessageChannel()
+		const worker = createForwardWorker({ port: port1 })
+		onTestFinished(() => worker.destroy())
+		onTestFinished(() => port2.close())
+		const ready = new Promise<unknown>((resolve) => {
+			port2.addEventListener('message', (event) => resolve(event.data), { once: true })
+		})
+		port2.start()
+		port2.postMessage(
+			{
+				context: { strict, architecture, limit },
+				weights: options.weights,
+				bytes,
+				runtime: 'kernel',
+				adapters: 2,
+				bindings: 2,
+			},
+			[bytes.buffer],
+		)
+		expect(await ready).toStrictEqual({ ready: true })
+		const spy = createRecordingPort(port2)
+		const forward = new PortForward({ port: spy.port, context, adapters: 2, bindings: 2 })
+		const pageBytes = computeCachePageBytes(architecture, 16, 'F32')
+		const stride = computeCacheRowBytes(architecture.groups * architecture.head, 'F32')
+		const pageA: BatchPage = {
+			id: 1,
+			format: 'F32',
+			block: 16,
+			buffer: new ArrayBuffer(pageBytes),
+			stride,
+		}
+		await forward.adapt({ adapter: adapterA })
+		await forward.batch({
+			spans: [
+				{
+					entries: [1, 2, 3],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+						[2, 2, 2],
+					],
+					pages: [pageA],
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		await forward.adapt({ adapter: adapterB })
+		await forward.adapt({ adapter: adapterA })
+		await forward.batch({
+			spans: [{ entries: [4], past: 3, positions: [[3, 3, 3]], pages: [pageA], readout: true }],
+			check: stageNothing,
+		})
+		// Under bindings: 2, past: 3 reuses pageA without re-uploading its buffer across A -> B -> A.
+		expect(spy.adapt.calls.map(([input]) => input)[2]).toStrictEqual({
+			digest: adapterA.digest,
+			scale: adapterA.scale,
+		})
+		expect(spy.batchWithBuffer.calls.map(([count]) => count)).toStrictEqual([0, 0])
+		// Under adapters: 2, adapt({}) retains pooled entries so re-attaching A transfers zero weights.
+		await forward.adapt({})
+		await forward.adapt({ adapter: adapterA })
+		expect(spy.adapt.calls.map(([input]) => input)[4]).toStrictEqual({
+			digest: adapterA.digest,
+			scale: adapterA.scale,
+		})
+		// LRU eviction: adding C evicts B (since A was most recently used), then D evicts A.
+		const adapterC = new Adapter({
+			digest: 'c'.repeat(64),
+			family: architecture.family,
+			alpha: 4,
+			pairs: [buildAdapterPair(architecture, 0, 'attn_v')],
+		})
+		const adapterD = new Adapter({
+			digest: 'd'.repeat(64),
+			family: architecture.family,
+			alpha: 4,
+			pairs: [buildAdapterPair(architecture, 0, 'attn_output')],
+		})
+		await forward.adapt({ adapter: adapterC })
+		await forward.adapt({ adapter: adapterD })
+		await forward.adapt({ adapter: adapterA })
+		expect(spy.adapt.calls.map(([input]) => input)[7]).toMatchObject({
+			adapter: { digest: adapterA.digest },
+		})
+		// Evicting A forces a full descriptor resend on the next adapt(A).
+		await forward.evict({ digests: [adapterA.digest] })
+		await forward.adapt({ adapter: adapterA })
+		expect(spy.adapt.calls.map(([input]) => input)[8]).toMatchObject({
+			adapter: { digest: adapterA.digest },
+		})
+	})
+
+	it('preserves pages layout and delta buffers without detachment and refuses malformed PackedCacheWire payloads', async () => {
+		const options = await createRoundOptions(BASE, 16)
+		onTestFinished(() => options.executor.destroy())
+		const { architecture } = options.context
+		const rows = BATCH_BLOCK + 2
+		const span = architecture.groups * architecture.head
+		const layers = architecture.layers
+		const stride = computeCacheRowBytes(span, 'Q8_0')
+		const page0 = new Uint8Array(layers * 2 * BATCH_BLOCK * stride)
+		const page1 = new Uint8Array(layers * 2 * 2 * stride)
+		const win = Float32Array.of(1, 2, 3, 4)
+		const mat = Float32Array.of(5, 6, 7, 8)
+		const delta: DeltaState = { past: rows, windows: [win], matrices: [mat] }
+		const receivedLoad: unknown[] = []
+		const channel = new MessageChannel()
+		onTestFinished(() => channel.port1.close())
+		onTestFinished(() => channel.port2.close())
+		channel.port1.addEventListener('message', (event) => {
+			if (!isForwardRequest(event.data)) return
+			if (event.data.command === 'save') {
+				const p0 = page0.slice()
+				const p1 = page1.slice()
+				const dWin = win.slice()
+				const dMat = mat.slice()
+				channel.port1.postMessage(
+					{
+						id: event.data.id,
+						outcome: 'value',
+						value: {
+							packed: true,
+							layout: 'pages',
+							format: 'Q8_0',
+							rows,
+							layers,
+							span,
+							stride,
+							pages: [p0, p1],
+							delta: { past: rows, windows: [dWin], matrices: [dMat] },
+						},
+					},
+					[p0.buffer, p1.buffer, dWin.buffer, dMat.buffer],
+				)
+				return
+			}
+			if (event.data.command === 'load') {
+				receivedLoad.push(event.data.input)
+				channel.port1.postMessage({ id: event.data.id, outcome: 'value' })
+			}
+		})
+		channel.port1.start()
+		const portForward = new PortForward({ port: channel.port2, context: options.context })
+		const saved = await portForward.save({ rows })
+		const reads = { count: 0 }
+		const observed = new Proxy(saved, {
+			get(target, prop) {
+				if (prop === 'keys' || prop === 'values') reads.count += 1
+				return Reflect.get(target, prop, target)
+			},
+		})
+		await portForward.load({ state: observed })
+		expect(reads.count).toBe(0)
+		expect(receivedLoad[0]).toMatchObject({
+			state: { packed: true, layout: 'pages', format: 'Q8_0', rows, layers, span, stride },
+		})
+		expect(saved.delta?.windows[0]?.buffer.byteLength).toBe(win.byteLength)
+		expect(saved.delta?.matrices[0]?.buffer.byteLength).toBe(mat.byteLength)
+		expect(readPackedCache(saved)).toMatchObject({ layout: 'pages', format: 'Q8_0', rows })
+		// Malformed PackedCacheWire checks: F32, undersized stride, and detached buffer.
+		const tinyBuffer = new ArrayBuffer(layers * 2 * 1 * 1)
+		expect(
+			isPackedCacheWire({
+				packed: true,
+				layout: 'contiguous',
+				format: 'F32',
+				rows: 1,
+				layers,
+				span,
+				stride: span * 4,
+				buffer: new ArrayBuffer(layers * 2 * span * 4),
+			}),
+		).toBe(false)
+		expect(
+			isPackedCacheWire({
+				packed: true,
+				layout: 'contiguous',
+				format: 'Q8_0',
+				rows: 1,
+				layers,
+				span,
+				stride: 1,
+				buffer: tinyBuffer,
+			}),
+		).toBe(false)
+		const detachedBuffer = new ArrayBuffer(layers * 2 * 1 * stride)
+		structuredClone(detachedBuffer, { transfer: [detachedBuffer] })
+		expect(
+			isPackedCacheWire({
+				packed: true,
+				layout: 'contiguous',
+				format: 'Q8_0',
+				rows: 1,
+				layers,
+				span,
+				stride,
+				buffer: detachedBuffer,
+			}),
+		).toBe(false)
+		const badOwner = {}
+		Object.defineProperty(badOwner, Symbol.for('@orkestrel/infer:packedCache'), {
+			value: {
+				layout: 'contiguous',
+				format: 'Q8_0',
+				rows: 1,
+				layers,
+				span,
+				stride: 1,
+				buffer: tinyBuffer,
+			},
+		})
+		expect(readPackedCache(badOwner)).toBeUndefined()
+		expect(delta.past).toBe(rows)
+	})
+
+	it('re-uploads batch pages and clears single-slot adapter pools under default bindings: 1 and adapters: 1', async () => {
+		const options = await createRoundOptions(BASE, 16)
+		onTestFinished(() => options.executor.destroy())
+		const { architecture, limit, strict } = options.context
+		const bytes = new Uint8Array(options.context.memory.buffer.slice(0, options.weights.length))
+		const module = requireValue(compileKernel(strict, false))
+		const context = { ...options.context, module }
+		const adapterA = new Adapter({
+			digest: 'a'.repeat(64),
+			family: architecture.family,
+			alpha: 4,
+			pairs: [buildAdapterPair(architecture, 0, 'attn_q')],
+		})
+		const adapterB = new Adapter({
+			digest: 'b'.repeat(64),
+			family: architecture.family,
+			alpha: 4,
+			pairs: [buildAdapterPair(architecture, 0, 'attn_k')],
+		})
+		const { port1, port2 } = new MessageChannel()
+		const worker = createForwardWorker({ port: port1 })
+		onTestFinished(() => worker.destroy())
+		onTestFinished(() => port2.close())
+		const ready = new Promise<unknown>((resolve) => {
+			port2.addEventListener('message', (event) => resolve(event.data), { once: true })
+		})
+		port2.start()
+		port2.postMessage(
+			{
+				context: { strict, architecture, limit },
+				weights: options.weights,
+				bytes,
+				runtime: 'kernel',
+			},
+			[bytes.buffer],
+		)
+		expect(await ready).toStrictEqual({ ready: true })
+		const spy = createRecordingPort(port2)
+		const forward = new PortForward({ port: spy.port, context, adapters: 1, bindings: 1 })
+		const pageBytes = computeCachePageBytes(architecture, 16, 'F32')
+		const stride = computeCacheRowBytes(architecture.groups * architecture.head, 'F32')
+		const pageA: BatchPage = {
+			id: 1,
+			format: 'F32',
+			block: 16,
+			buffer: new ArrayBuffer(pageBytes),
+			stride,
+		}
+		await forward.adapt({ adapter: adapterA })
+		await forward.batch({
+			spans: [
+				{
+					entries: [1, 2, 3],
+					past: 0,
+					positions: [
+						[0, 0, 0],
+						[1, 1, 1],
+						[2, 2, 2],
+					],
+					pages: [pageA],
+					readout: true,
+				},
+			],
+			check: stageNothing,
+		})
+		await forward.adapt({ adapter: adapterB })
+		await forward.adapt({ adapter: adapterA })
+		await forward.batch({
+			spans: [{ entries: [4], past: 3, positions: [[3, 3, 3]], pages: [pageA], readout: true }],
+			check: stageNothing,
+		})
+		expect(spy.batchWithBuffer.calls.map(([count]) => count)).toStrictEqual([0, 1])
+		// Under adapters: 1, adapt({}) drops the active digest so re-attaching resends full weights.
+		await forward.adapt({})
+		await forward.adapt({ adapter: adapterA })
+		expect(spy.adapt.calls.map(([input]) => input).at(-1)).toMatchObject({
+			adapter: { digest: adapterA.digest },
+		})
+	})
+
+	it('evicts an initial composed AdapterSum when one of its seeded member digests is evicted', async () => {
+		const options = await createRoundOptions(BASE, 16)
+		onTestFinished(() => options.executor.destroy())
+		const { architecture, limit, strict } = options.context
+		const bytes = new Uint8Array(options.context.memory.buffer.slice(0, options.weights.length))
+		const module = requireValue(compileKernel(strict, false))
+		const context = { ...options.context, module }
+		const memberA = new Adapter({
+			digest: '1'.repeat(64),
+			family: architecture.family,
+			alpha: 4,
+			pairs: [buildAdapterPair(architecture, 0, 'attn_q')],
+		})
+		const memberB = new Adapter({
+			digest: '2'.repeat(64),
+			family: architecture.family,
+			alpha: 4,
+			pairs: [buildAdapterPair(architecture, 0, 'attn_k')],
+		})
+		const sum = requireValue(buildAdapterSum([memberA, memberB]), 'the composed AdapterSum')
+		const memberDigests = (sum.members ?? []).map((member) => member.digest)
+		const { port1, port2 } = new MessageChannel()
+		const worker = createForwardWorker({ port: port1 })
+		onTestFinished(() => worker.destroy())
+		onTestFinished(() => port2.close())
+		const ready = new Promise<unknown>((resolve) => {
+			port2.addEventListener('message', (event) => resolve(event.data), { once: true })
+		})
+		port2.start()
+		const adapterOptions = adapterToOptions(sum)
+		port2.postMessage(
+			{
+				context: { strict, architecture, limit },
+				weights: options.weights,
+				bytes,
+				runtime: 'kernel',
+				adapter: adapterOptions,
+				adapters: 2,
+			},
+			[bytes.buffer],
+		)
+		expect(await ready).toStrictEqual({ ready: true })
+		const spy = createRecordingPort(port2)
+		const forward = new PortForward({
+			port: spy.port,
+			context,
+			adapter: sum.digest,
+			members: memberDigests,
+			adapters: 2,
+		})
+		await forward.evict({ digests: [memberA.digest] })
+		await forward.adapt({ adapter: sum })
+		expect(spy.adapt.calls.map(([input]) => input)[0]).toMatchObject({
+			adapter: { digest: sum.digest },
+		})
 	})
 })

@@ -308,9 +308,14 @@ describe('FORWARD_PROGRAMS', () => {
 						['outer', 'routeFused', 'expertBucket', 'multiplyLora'].includes(program) ||
 						(program === 'lora' && entry === 'projectFast') ||
 						(program === 'attend' &&
-							['decode', 'slotDecode', 'slotsDecode', 'slotsF16Decode', 'slotsQ8_0Decode'].includes(
-								entry,
-							))
+							[
+								'decode',
+								'slotDecode',
+								'slotsDecode',
+								'slotsF16Decode',
+								'slotsQ8_0Fast',
+								'slotsQ8_0Decode',
+							].includes(entry))
 							? [256, 1, 1]
 							: [64, 1, 1],
 						'shape',

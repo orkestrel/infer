@@ -8201,7 +8201,10 @@ export interface ForwardFault {
  * `runtime` forces a rung; absent, the worker derives it from the host. `host` sizes the thread
  * host of the threaded kernel rung. `stop` is the shared stop slot the worker's `check` reads,
  * absent where no shared memory exists. `adapter` and `patch` are plain descriptors loaded at
- * start. `request`, `limits`, `features`, and `languages` configure the graphics rung's device, and
+ * start. `adapters` bounds the pooled adapter entries kept resident on the graphics rung and the
+ * worker (Default: 1). `budget` bounds pooled adapter VRAM bytes on the graphics rung. `bindings`
+ * bounds worker-side batch page and delta cache slots retained across adapter swaps (Default: 1).
+ * `request`, `limits`, `features`, and `languages` configure the graphics rung's device, and
  * `chunk` and `taper` bound its passes, as `GraphicsForwardOptions` holds them.
  *
  * @example
@@ -8240,10 +8243,12 @@ export interface ForwardSetup {
 	readonly cap?: number
 	/** Holds the single-sequence GPU attention KV cache format of the graphics rung. */
 	readonly cache?: CacheFormat
-	/** Holds the maximum adapter `GPUBuffer` entries kept resident in VRAM by the graphics rung. */
+	/** Holds the maximum adapter `GPUBuffer` entries kept resident in VRAM by the graphics rung. Default: 1. */
 	readonly adapters?: number
 	/** Holds the maximum VRAM bytes across pooled adapter buffers on the graphics rung. */
 	readonly budget?: number
+	/** Holds the maximum binding cache slots retained across adapter swaps on the worker. Default: 1. */
+	readonly bindings?: number
 	/** Holds optional shader feature overrides of the graphics rung. */
 	readonly features?: Partial<ShaderFeatures>
 	/** Holds optional WGSL language extensions of the graphics rung, as a list a clone carries. */
@@ -8330,6 +8335,107 @@ export type ForwardCommand =
 	| 'destroy'
 
 /**
+ * Carries a compact packed `Q8_0` or `F16` attention KV cache without `Float32Array` materialization.
+ *
+ * @example
+ * ```ts
+ * const buffer = new ArrayBuffer(2 * 2 * 4 * 68)
+ * const carrier: PackedCacheCarrier = { layout: 'contiguous', format: 'Q8_0', rows: 4, layers: 2, span: 64, stride: 68, buffer }
+ * ```
+ */
+export type PackedCacheCarrier =
+	| {
+			/** Names the contiguous layer-major buffer layout emitted by `GraphicsForward.save`. */
+			readonly layout: 'contiguous'
+			/** Names the packed attention KV cache format (`'F16'` or `'Q8_0'`). */
+			readonly format: CacheFormat
+			/** Holds the number of cache rows the carrier holds. */
+			readonly rows: number
+			/** Holds the number of attention layers stored in `buffer`. */
+			readonly layers: number
+			/** Holds the flattened KV width per row (`groups * head`). */
+			readonly span: number
+			/** Holds the byte stride per packed KV row. */
+			readonly stride: number
+			/** Holds the raw packed bytes across all attention layers (`layers * 2 * rows * stride`). */
+			readonly buffer: ArrayBuffer
+	  }
+	| {
+			/** Names the paged block layout emitted by `Backbone` packed storage. */
+			readonly layout: 'pages'
+			/** Names the packed attention KV cache format (`'F16'` or `'Q8_0'`). */
+			readonly format: CacheFormat
+			/** Holds the number of cache rows the carrier holds. */
+			readonly rows: number
+			/** Holds the number of attention layers stored across `pages`. */
+			readonly layers: number
+			/** Holds the flattened KV width per row (`groups * head`). */
+			readonly span: number
+			/** Holds the byte stride per packed KV row. */
+			readonly stride: number
+			/** Holds the packed pages covering `[0, rows)` in `BATCH_BLOCK`-row slices. */
+			readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
+	  }
+
+/**
+ * Carries a compact packed `Q8_0` or `F16` attention KV cache across a worker message port without
+ * materializing `Float32Array` key or value arrays.
+ *
+ * @remarks
+ * Validated by `isPackedCacheWire`, which requires `format` to be `'F16'` or `'Q8_0'`, positive
+ * safe-integer dimensions, a row `stride` at least the format's packed row width, a safe-integer
+ * total byte count, and attached backing buffers matching the layout (`'contiguous'` or `'pages'`).
+ *
+ * @example
+ * ```ts
+ * const buffer = new ArrayBuffer(2 * 2 * 4 * 68)
+ * const contiguous: PackedCacheWire = { packed: true, layout: 'contiguous', format: 'Q8_0', rows: 4, layers: 2, span: 64, stride: 68, buffer }
+ * const paged: PackedCacheWire = { packed: true, layout: 'pages', format: 'Q8_0', rows: 4, layers: 2, span: 64, stride: 68, pages: [new Uint8Array(buffer)] }
+ * ```
+ */
+export type PackedCacheWire =
+	| {
+			/** Marks this value as a compact packed cache wire carrier. */
+			readonly packed: true
+			/** Names the contiguous layer-major buffer layout emitted by `GraphicsForward.save`. */
+			readonly layout: 'contiguous'
+			/** Names the packed attention KV cache format (`'F16'` or `'Q8_0'`). */
+			readonly format: CacheFormat
+			/** Holds the number of cache rows the carrier holds. */
+			readonly rows: number
+			/** Holds the number of attention layers stored in `buffer`. */
+			readonly layers: number
+			/** Holds the flattened KV width per row (`groups * head`). */
+			readonly span: number
+			/** Holds the byte stride per packed KV row. */
+			readonly stride: number
+			/** Holds the raw packed bytes across all attention layers (`layers * 2 * rows * stride`). */
+			readonly buffer: ArrayBuffer
+			/** Holds the delta blocks' state after those rows, where the base has delta blocks. */
+			readonly delta?: DeltaState
+	  }
+	| {
+			/** Marks this value as a compact packed cache wire carrier. */
+			readonly packed: true
+			/** Names the paged block layout emitted by `Backbone` packed storage. */
+			readonly layout: 'pages'
+			/** Names the packed attention KV cache format (`'F16'` or `'Q8_0'`). */
+			readonly format: CacheFormat
+			/** Holds the number of cache rows the carrier holds. */
+			readonly rows: number
+			/** Holds the number of attention layers stored across `pages`. */
+			readonly layers: number
+			/** Holds the flattened KV width per row (`groups * head`). */
+			readonly span: number
+			/** Holds the byte stride per packed KV row. */
+			readonly stride: number
+			/** Holds the packed pages covering `[0, rows)` in `BATCH_BLOCK`-row slices. */
+			readonly pages: ReadonlyArray<Uint8Array<ArrayBuffer>>
+			/** Holds the delta blocks' state after those rows, where the base has delta blocks. */
+			readonly delta?: DeltaState
+	  }
+
+/**
  * Names the result of any command a forward worker answers with a value, on either rung.
  *
  * @example
@@ -8344,6 +8450,7 @@ export type ForwardValue =
 	| RoundResult
 	| PrefillResult
 	| CacheState
+	| PackedCacheWire
 	| ScoreResult
 	| ForwardBatchValue
 
@@ -8471,13 +8578,16 @@ export interface ForwardCall {
  *
  * @remarks
  * `port` is the channel end the worker answers on. `context` is the calling side's context.
- * `adapter` and `patch` hold the digests of the descriptors the setup carried. `stop` is the
- * one-slot buffer the setup carried, `Int32Array.BYTES_PER_ELEMENT` bytes; the forward stores a
- * request's id there when that request's `check` throws. `signal` aborts with the worker's
- * failure, and every call in flight rejects with its reason. `terminate` ends the worker when the
- * forward is destroyed. `timeout` is the longest wait, in milliseconds, for the worker's reply to a
- * destroy before the forward ends it, a positive integer up to `MAX_TIMEOUT_MS`. Default:
- * `THREAD_TIMEOUT`.
+ * `adapter` and `patch` hold the digests of the descriptors the setup carried, and `members` lists
+ * the initial composed adapter's member digests so `evict` stays synchronized with the worker.
+ * `adapters` bounds pooled adapter digests tracked across swaps without re-transferring weights
+ * (Default: 1). `bindings` bounds worker-side batch page and delta cache slots retained across
+ * adapter swaps (Default: 1). `stop` is the one-slot buffer the setup carried,
+ * `Int32Array.BYTES_PER_ELEMENT` bytes; the forward stores a request's id there when that request's
+ * `check` throws. `signal` aborts with the worker's failure, and every call in flight rejects with
+ * its reason. `terminate` ends the worker when the forward is destroyed. `timeout` is the longest
+ * wait, in milliseconds, for the worker's reply to a destroy before the forward ends it, a positive
+ * integer up to `MAX_TIMEOUT_MS`. Default: `THREAD_TIMEOUT`.
  *
  * @example
  * ```ts
@@ -8491,8 +8601,14 @@ export interface PortForwardOptions {
 	readonly context: ExecutorContext
 	/** Holds the digest of the initial adapter the setup carried. */
 	readonly adapter?: Digest
+	/** Holds the member digests of the initial composed adapter the setup carried. */
+	readonly members?: readonly string[]
 	/** Holds the digest of the initial section patch the setup carried. */
 	readonly patch?: Digest
+	/** Holds the maximum pooled adapter digests tracked across swaps without re-transferring weights. Default: 1. */
+	readonly adapters?: number
+	/** Holds the maximum binding cache slots retained across adapter swaps on the worker. Default: 1. */
+	readonly bindings?: number
 	/** Holds the shared stop slot the worker reads. */
 	readonly stop?: SharedArrayBuffer
 	/** Aborts with the worker's failure; every call in flight rejects with its reason. */

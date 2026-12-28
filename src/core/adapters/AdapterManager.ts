@@ -7,6 +7,7 @@ import type {
 	Digest,
 } from '../types.js'
 import {
+	isArray,
 	isFiniteNumber,
 	isFunction,
 	isObject,
@@ -16,9 +17,10 @@ import {
 	optionFaultToError,
 	resolveOptions,
 } from '@orkestrel/contract'
-import { SHA256_PATTERN } from '../constants.js'
+import { ADAPTER_RANK_LIMIT, SHA256_PATTERN } from '../constants.js'
 import { InferError } from '../errors.js'
 import { checkAdapterBinding, renderNumber } from '../helpers.js'
+import { isPositiveInteger } from '../validators.js'
 
 /**
  * Manages a live labeled registry of validated LoRA adapters selectable by name on an
@@ -26,10 +28,11 @@ import { checkAdapterBinding, renderNumber } from '../helpers.js'
  *
  * @remarks
  * Every label must be a non-empty trimmed string without `>`, `#`, or `@`. Every adapter added or
- * replaced is validated for shape, finite `scale`, and optional binding against `architecture`. A
- * manager that holds a `base` refuses an adapter that declares another base, or none, with the
- * `BINDING` code. Mutations through `replace`, `remove`, and `clear` notify the optional `change`
- * hook so owning providers invalidate cached compositions and active bindings safely.
+ * replaced is validated for shape, finite `scale`, optional binding against `architecture`, and a
+ * maximum pair rank of `ADAPTER_RANK_LIMIT` (`ARGUMENT` when exceeded). A manager that holds a
+ * `base` refuses an adapter that declares another base, or none, with the `BINDING` code. Mutations
+ * through `replace`, `remove`, and `clear` notify the optional `change` hook so owning providers
+ * invalidate cached compositions and active bindings safely.
  *
  * @example
  * ```ts
@@ -236,6 +239,21 @@ export class AdapterManager implements AdapterManagerInterface {
 			)
 		}
 		if (this.#architecture !== undefined) checkAdapterBinding(adapter, this.#architecture)
+		const rank = adapter.pairs.reduce((most, pair) => {
+			if (!isRecord(pair) || !isPositiveInteger(pair.rank)) {
+				throw new InferError(
+					`The adapter for ${JSON.stringify(label)} holds a malformed pair without a positive integer rank.`,
+					{ code: 'ARGUMENT', context: { adapter: label } },
+				)
+			}
+			return Math.max(most, pair.rank)
+		}, 0)
+		if (rank > ADAPTER_RANK_LIMIT) {
+			throw new InferError(
+				`The adapter for ${JSON.stringify(label)} holds a pair of rank ${renderNumber(rank)}; a registered adapter takes a rank of at most ${renderNumber(ADAPTER_RANK_LIMIT)}.`,
+				{ code: 'ARGUMENT', context: { adapter: label, rank, limit: ADAPTER_RANK_LIMIT } },
+			)
+		}
 		return adapter
 	}
 
@@ -248,6 +266,7 @@ export class AdapterManager implements AdapterManagerInterface {
 			'alpha' in value &&
 			'scale' in value &&
 			'pairs' in value &&
+			isArray(value.pairs) &&
 			'scaled' in value &&
 			isFunction(value.scaled)
 		)

@@ -4,6 +4,7 @@ import type { BatchPage } from '@src/core'
 import {
 	Adapter,
 	ADAPTER_BUDGET,
+	alignOffset,
 	buildAdapterSum,
 	buildPassAdapter,
 	computeCacheRowBytes,
@@ -16,6 +17,7 @@ import {
 	CONVOLUTION_TAPS,
 	FORWARD_CHUNK,
 	GraphicsForward,
+	isCacheState,
 	isInferError,
 	planPasses,
 	readDeviceLimits,
@@ -32,6 +34,7 @@ import {
 	buildTinyHybridBase,
 	createBackboneOptions,
 	createMockGraphicsDevice,
+	createRecordingAdapter,
 	matchesBits,
 	recordUploads,
 	stageNothing,
@@ -2969,5 +2972,367 @@ describe('GraphicsForward', () => {
 			check: stageNothing,
 		})
 		expect(resA.logits).toHaveLength(1)
+	})
+
+	it('streams fused stacked adapter writes in <= UPLOAD_CHUNK pieces while reading each pair once', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		onTestFinished(() => options.executor.destroy())
+		const rank = 2 ** 14
+		const recorded = createRecordingAdapter({
+			digest: '7'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [
+				buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', rank, 4, 3),
+				buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_k', rank, 4, 5),
+				buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_v', rank, 4, 7),
+			],
+		})
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 26,
+			maxStorageBufferBindingSize: 2 ** 26,
+		})
+		const uploads = recordUploads(mock)
+		const limits = readDeviceLimits(mock.limits)
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			uploads.device,
+			{ context: { ...options.context, strict: false }, weights: options.weights },
+		])
+		onTestFinished(() => forward.destroy())
+		await forward.adapt({ adapter: recorded.adapter, scale: 1 })
+		expect(recorded.reads.calls.flat().toSorted()).toStrictEqual([
+			'attn_k.down',
+			'attn_k.up',
+			'attn_q.down',
+			'attn_q.up',
+			'attn_v.down',
+			'attn_v.up',
+		])
+		const totals = uploads.segments.map((segment) =>
+			segment.reduce((total, [, size]) => total + size, 0),
+		)
+		expect(Math.max(...totals)).toBeLessThanOrEqual(UPLOAD_CHUNK)
+		expect(uploads.state.overlaps).toBe(0)
+		const layout = computePassAdapterLayout(recorded.adapter, 16, limits.alignment)
+		const adapterBuf = requireValue(mock.buffers.at(-1), 'the streamed adapter buffer')
+		// Deduplicated layout places scratch first, then stacked q/k/v down matrices once, then up matrices once.
+		const qPair = requireValue(recorded.adapter.pairs[0], 'q pair')
+		const kPair = requireValue(recorded.adapter.pairs[1], 'k pair')
+		const vPair = requireValue(recorded.adapter.pairs[2], 'v pair')
+		const totalRank = qPair.rank + kPair.rank + vPair.rank
+		const stackBase =
+			Math.ceil(Math.max(16, 4 * 16 * totalRank) / limits.alignment) * limits.alignment
+		const qDown = qPair.down
+		const kDown = kPair.down
+		const vDown = vPair.down
+		expect(
+			matchesBits(new Float32Array(adapterBuf.bytes.buffer, stackBase, qDown.length), qDown),
+		).toBe(true)
+		expect(
+			matchesBits(
+				new Float32Array(adapterBuf.bytes.buffer, stackBase + qDown.byteLength, kDown.length),
+				kDown,
+			),
+		).toBe(true)
+		expect(
+			matchesBits(
+				new Float32Array(
+					adapterBuf.bytes.buffer,
+					stackBase + qDown.byteLength + kDown.byteLength,
+					vDown.length,
+				),
+				vDown,
+			),
+		).toBe(true)
+		const qUpOff =
+			Math.ceil(
+				(stackBase + qDown.byteLength + kDown.byteLength + vDown.byteLength) / limits.alignment,
+			) * limits.alignment
+		const kUpOff = Math.ceil((qUpOff + qPair.up.byteLength) / limits.alignment) * limits.alignment
+		const vUpOff = Math.ceil((kUpOff + kPair.up.byteLength) / limits.alignment) * limits.alignment
+		expect(
+			matchesBits(new Float32Array(adapterBuf.bytes.buffer, qUpOff, qPair.up.length), qPair.up),
+		).toBe(true)
+		expect(
+			matchesBits(new Float32Array(adapterBuf.bytes.buffer, kUpOff, kPair.up.length), kPair.up),
+		).toBe(true)
+		expect(
+			matchesBits(new Float32Array(adapterBuf.bytes.buffer, vUpOff, vPair.up.length), vPair.up),
+		).toBe(true)
+		expect(adapterBuf.bytes.byteLength).toBeLessThan(
+			layout.length + qDown.byteLength + kDown.byteLength + vDown.byteLength,
+		)
+	})
+
+	it('saves and loads raw Q8_0 cache bytes without materializing Float32 arrays until read', async () => {
+		const options = await createBackboneOptions(buildQ8SlotTestBase('normal'), 16)
+		onTestFinished(() => options.executor.destroy())
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 24,
+			maxStorageBufferBindingSize: 2 ** 24,
+		})
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			mock.device,
+			{ context: { ...options.context, strict: false }, weights: options.weights, cache: 'Q8_0' },
+		])
+		onTestFinished(() => forward.destroy())
+		const rows = 4
+		const span = options.context.architecture.groups * options.context.architecture.head
+		const source: {
+			readonly rows: number
+			readonly keys: readonly Float32Array[]
+			readonly values: readonly Float32Array[]
+		} = {
+			rows,
+			keys: Array.from({ length: options.context.architecture.layers }, (_unused, layer) =>
+				Float32Array.from({ length: rows * span }, (_item, at) => ((layer * 7 + at) % 13) * 0.125),
+			),
+			values: Array.from({ length: options.context.architecture.layers }, (_unused, layer) =>
+				Float32Array.from(
+					{ length: rows * span },
+					(_item, at) => ((layer * 11 + at) % 17) * 0.0625,
+				),
+			),
+		}
+		await forward.load({ state: source })
+		const saved = await forward.save({ rows })
+		expect(Object.keys(saved).toSorted()).toStrictEqual(['keys', 'rows', 'values'])
+		const reads = { count: 0 }
+		const observed = new Proxy(saved, {
+			get(target, prop) {
+				if (prop === 'keys' || prop === 'values') reads.count += 1
+				return Reflect.get(target, prop, target)
+			},
+		})
+		await forward.load({ state: observed })
+		expect(reads.count).toBe(0)
+		expect(isCacheState(observed)).toBe(true)
+		expect(reads.count).toBeGreaterThan(0)
+		const keysFirst = observed.keys
+		const valuesFirst = observed.values
+		expect(observed.keys).toBe(keysFirst)
+		expect(observed.values).toBe(valuesFirst)
+
+		const badCarrier = Object.defineProperty(
+			{
+				rows: rows - 1,
+				keys: saved.keys,
+				values: saved.values,
+			},
+			Symbol.for('@orkestrel/infer:packedCache'),
+			{
+				value: {
+					layout: 'pages',
+					format: 'Q8_0',
+					rows: rows + 1,
+					layers: options.context.architecture.layers,
+					span,
+					stride: Math.ceil(span / 32) * 34,
+					pages: [new Uint8Array(1), new Uint8Array(1)],
+				},
+				enumerable: false,
+			},
+		)
+		const badReads = { count: 0 }
+		const badObserved = new Proxy(badCarrier, {
+			get(target, prop) {
+				if (prop === 'keys' || prop === 'values') badReads.count += 1
+				return Reflect.get(target, prop, target)
+			},
+		})
+		await expect(forward.load({ state: badObserved })).resolves.toBeUndefined()
+		expect(badReads.count).toBeGreaterThan(0)
+	})
+
+	it('deduplicates stacked ffn_gate/ffn_up down matrices in #planFusedAdapter with contiguous stacked offsets', async () => {
+		const options = await createBackboneOptions(
+			buildTinyHybridBase(13, TINY_HYBRID_ARCHITECTURE.vocabulary, [], 'Q8_0'),
+			64,
+		)
+		onTestFinished(() => options.executor.destroy())
+		const gatePair = buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'ffn_gate')
+		const upPair = buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'ffn_up')
+		const adapter = new Adapter({
+			digest: 'd'.repeat(64),
+			family: TINY_HYBRID_ARCHITECTURE.family,
+			alpha: 8,
+			pairs: [gatePair, upPair],
+		})
+		const limits = {
+			maxBufferSize: 2 ** 32,
+			maxStorageBufferBindingSize: 2 ** 32,
+			maxStorageBuffersPerShaderStage: 10,
+			minStorageBufferOffsetAlignment: 256,
+			minUniformBufferOffsetAlignment: 256,
+			maxComputeWorkgroupsPerDimension: 65_535,
+			maxComputeInvocationsPerWorkgroup: 256,
+			maxComputeWorkgroupStorageSize: 16_384,
+		}
+		const adapterBufs = new Set<object>()
+		const writtenByBuf = new Map<object, number>()
+		const writesByBuf = new Map<
+			object,
+			Array<{ readonly offset: number; readonly bytes: number }>
+		>()
+		const createdSizes: number[] = []
+		const mockDevice = Object.assign(
+			{
+				limits,
+				features: new Set<string>(),
+				lost: new Promise<never>(stageNothing),
+				queue: {
+					writeBuffer: (buf: object, offset: number, data: ArrayBufferView) => {
+						writtenByBuf.set(buf, (writtenByBuf.get(buf) ?? 0) + data.byteLength)
+						const list = writesByBuf.get(buf) ?? []
+						list.push({ offset, bytes: data.byteLength })
+						writesByBuf.set(buf, list)
+					},
+					submit: () => undefined,
+					onSubmittedWorkDone: async () => undefined,
+				},
+				pushErrorScope: () => undefined,
+				destroy: () => undefined,
+			},
+			{
+				createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => {
+					const buf = {
+						size: descriptor.size,
+						usage: descriptor.usage,
+						destroy: stageNothing,
+					}
+					createdSizes.push(descriptor.size)
+					adapterBufs.add(buf)
+					return buf
+				},
+				createBindGroupLayout: () => ({}),
+				createBindGroup: () => ({}),
+				createPipelineLayout: () => ({}),
+				createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
+				createComputePipelineAsync: async () => ({}),
+				popErrorScope: async () => null,
+			},
+		)
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			mockDevice,
+			{ context: { ...options.context, strict: false }, weights: options.weights },
+		])
+		const beforeSet = new Set(adapterBufs)
+		await forward.adapt({ adapter })
+		const freshBufs = Array.from(adapterBufs).filter((b) => !beforeSet.has(b))
+		const baseWriteBytes = adapter.pairs.reduce(
+			(sum, pair) => sum + 4 * pair.rank * (pair.columns + pair.rows),
+			0,
+		)
+		const totalWritten = freshBufs.reduce((sum, b) => sum + (writtenByBuf.get(b) ?? 0), 0)
+		expect(totalWritten).toBe(baseWriteBytes)
+		expect(freshBufs).toHaveLength(1)
+		const adapterBuf = requireValue(freshBufs[0], 'the deduplicated adapter buffer')
+		const writes = requireValue(writesByBuf.get(adapterBuf), 'the adapter buffer writes')
+		const active = Math.min(options.context.limit, FORWARD_CHUNK)
+		const scratchBytes = alignOffset(Math.max(16, 4 * active * (gatePair.rank + upPair.rank)), 256)
+		const gateDown = writes[0]
+		const gateUp = writes[1]
+		const upDown = writes[2]
+		const upUp = writes[3]
+		expect(gateDown?.offset).toBe(scratchBytes)
+		expect(upDown?.offset).toBe(scratchBytes + gatePair.down.byteLength)
+		expect(gateUp?.offset).toBe(
+			alignOffset(scratchBytes + gatePair.down.byteLength + upPair.down.byteLength, 256),
+		)
+		expect(upUp?.offset).toBe(alignOffset((gateUp?.offset ?? 0) + gatePair.up.byteLength, 256))
+		expect(createdSizes.length).toBeGreaterThan(0)
+		await forward.destroy()
+	})
+
+	it('falls back to baseLayout without relocating pairs when an adapter carries MoE experts > 1', async () => {
+		const options = await createBackboneOptions(
+			buildMoEBase({ architecture: TINY_MOE_ARCHITECTURE, format: 'F32', seed: 11 }),
+			16,
+		)
+		onTestFinished(() => options.executor.destroy())
+		const moe = requireValue(TINY_MOE_ARCHITECTURE.moe, 'TINY_MOE_ARCHITECTURE.moe')
+		const rank = 2
+		const moePair = {
+			name: 'blk.0.ffn_gate_exps.weight',
+			layer: 0,
+			group: 'moe' as const,
+			slot: 'gate' as const,
+			target: 'ffn_gate_exps' as const,
+			columns: TINY_MOE_ARCHITECTURE.dimension,
+			rows: TINY_MOE_ARCHITECTURE.width,
+			rank,
+			alpha: 4,
+			experts: moe.experts,
+			down: new Float32Array(moe.experts * rank * TINY_MOE_ARCHITECTURE.dimension),
+			up: new Float32Array(moe.experts * TINY_MOE_ARCHITECTURE.width * rank),
+		}
+		const adapter = new Adapter({
+			digest: 'e'.repeat(64),
+			family: TINY_MOE_ARCHITECTURE.family,
+			alpha: 4,
+			pairs: [moePair],
+		})
+		const limits = {
+			maxBufferSize: 2 ** 32,
+			maxStorageBufferBindingSize: 2 ** 32,
+			maxStorageBuffersPerShaderStage: 10,
+			minStorageBufferOffsetAlignment: 256,
+			minUniformBufferOffsetAlignment: 256,
+			maxComputeWorkgroupsPerDimension: 65_535,
+			maxComputeInvocationsPerWorkgroup: 256,
+			maxComputeWorkgroupStorageSize: 16_384,
+		}
+		const adapterBufs = new Set<object>()
+		const writesByBuf = new Map<
+			object,
+			Array<{ readonly offset: number; readonly bytes: number }>
+		>()
+		const mockDevice = Object.assign(
+			{
+				limits,
+				features: new Set<string>(),
+				lost: new Promise<never>(stageNothing),
+				queue: {
+					writeBuffer: (buf: object, offset: number, data: ArrayBufferView) => {
+						const list = writesByBuf.get(buf) ?? []
+						list.push({ offset, bytes: data.byteLength })
+						writesByBuf.set(buf, list)
+					},
+					submit: () => undefined,
+					onSubmittedWorkDone: async () => undefined,
+				},
+				pushErrorScope: () => undefined,
+				destroy: () => undefined,
+			},
+			{
+				createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => {
+					const buf = { size: descriptor.size, usage: descriptor.usage, destroy: stageNothing }
+					adapterBufs.add(buf)
+					return buf
+				},
+				createBindGroupLayout: () => ({}),
+				createBindGroup: () => ({}),
+				createPipelineLayout: () => ({}),
+				createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
+				createComputePipelineAsync: async () => ({}),
+				popErrorScope: async () => null,
+			},
+		)
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			mockDevice,
+			{ context: { ...options.context, strict: false }, weights: options.weights },
+		])
+		const beforeSet = new Set(adapterBufs)
+		await forward.adapt({ adapter })
+		const freshBufs = Array.from(adapterBufs).filter((b) => !beforeSet.has(b))
+		expect(freshBufs).toHaveLength(1)
+		const adapterBuf = requireValue(freshBufs[0], 'the MoE fallback adapter buffer')
+		const baseLayout = computePassAdapterLayout(adapter, options.context.limit, 256)
+		const pairOffsets = requireValue(baseLayout.pairs[0], 'base MoE pair offsets')
+		const writes = requireValue(writesByBuf.get(adapterBuf), 'MoE adapter buffer writes')
+		expect(Reflect.get(adapterBuf, 'size')).toBe(Math.max(16, baseLayout.length))
+		expect(writes.map((entry) => entry.offset)).toStrictEqual([pairOffsets.down, pairOffsets.up])
+		await forward.destroy()
 	})
 })

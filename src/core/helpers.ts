@@ -62,6 +62,9 @@ import type {
 	BatchPage,
 	BindingKey,
 	CacheSnapshot,
+	CacheState,
+	PackedCacheCarrier,
+	PackedCacheWire,
 	ChatFormatResult,
 	ChatTemplateRenderOptions,
 	DeviceReading,
@@ -256,12 +259,14 @@ import {
 } from '@orkestrel/wgsl'
 import {
 	admitValue,
+	arrayOf,
 	attempt,
 	canonicalStringify,
 	defaultOption,
 	describeFaults,
 	holds,
 	isArray,
+	isArrayBuffer,
 	isBoolean,
 	isFiniteNumber,
 	isFloat32Array,
@@ -461,6 +466,7 @@ import {
 	DIFFUSER_NOISE_STREAM,
 	DIFFUSER_SPACINGS,
 	DIFFUSER_STRIP_LIMIT,
+	BATCH_BLOCK,
 } from './constants.js'
 import { headRecordContract } from './contracts.js'
 import { isInferError, InferError } from './errors.js'
@@ -23905,6 +23911,220 @@ export function writeSharedEmbedding(owner: object, entry: SharedEmbedding): voi
 }
 
 /**
+ * Materializes and memoizes `Float32Array` key and value arrays for a compact packed cache carrier
+ * attached to `owner`.
+ *
+ * @param owner - The `CacheState` object that memoizes the unpacked views
+ * @param carrier - The compact packed cache carrier to decode
+ * @returns The unpacked `[keys, values]` arrays in attention-layer order
+ *
+ * @example
+ * ```ts
+ * const carrier: PackedCacheCarrier = { layout: 'contiguous', format: 'F16', rows: 1, layers: 1, span: 4, stride: 8, buffer: new ArrayBuffer(16) }
+ * const [keys, values] = unpackPackedCache({}, carrier)
+ * keys.length === 1 && values.length === 1 // true
+ * ```
+ */
+export function unpackPackedCache(
+	owner: object,
+	carrier: PackedCacheCarrier,
+): readonly [keys: readonly Float32Array[], values: readonly Float32Array[]] {
+	const slot = Symbol.for('@orkestrel/infer:packedCacheUnpacked')
+	const previous: unknown = Reflect.get(owner, slot)
+	if (
+		isRecord(previous) &&
+		previous.carrier === carrier &&
+		isArray(previous.unpacked) &&
+		previous.unpacked.length === 2
+	) {
+		const isFloat32List = arrayOf(isFloat32Array)
+		const cachedKeys = previous.unpacked[0]
+		const cachedValues = previous.unpacked[1]
+		if (isFloat32List(cachedKeys) && isFloat32List(cachedValues)) {
+			return [cachedKeys, cachedValues]
+		}
+	}
+	const keys = Array.from(
+		{ length: carrier.layers },
+		() => new Float32Array(carrier.rows * carrier.span),
+	)
+	const values = Array.from(
+		{ length: carrier.layers },
+		() => new Float32Array(carrier.rows * carrier.span),
+	)
+	if (carrier.layout === 'contiguous') {
+		const page: BatchPage = {
+			id: 0,
+			format: carrier.format,
+			block: carrier.rows,
+			buffer: carrier.buffer,
+			stride: carrier.stride,
+		}
+		for (let layer = 0; layer < carrier.layers; layer += 1) {
+			const kOut = keys[layer]
+			const vOut = values[layer]
+			if (kOut === undefined || vOut === undefined) continue
+			for (let row = 0; row < carrier.rows; row += 1) {
+				readCacheRow(page, layer, false, row, kOut, row * carrier.span, carrier.span)
+				readCacheRow(page, layer, true, row, vOut, row * carrier.span, carrier.span)
+			}
+		}
+	} else {
+		for (let pageIndex = 0; pageIndex < carrier.pages.length; pageIndex += 1) {
+			const bytes = carrier.pages[pageIndex]
+			if (bytes === undefined) continue
+			const block = Math.min(BATCH_BLOCK, carrier.rows - pageIndex * BATCH_BLOCK)
+			const buffer =
+				bytes.byteOffset === 0 && bytes.buffer.byteLength === bytes.byteLength
+					? bytes.buffer
+					: bytes.slice().buffer
+			const source: BatchPage = {
+				id: pageIndex,
+				format: carrier.format,
+				block,
+				buffer,
+				stride: carrier.stride,
+			}
+			for (let layer = 0; layer < carrier.layers; layer += 1) {
+				const key = keys[layer]
+				const value = values[layer]
+				if (key === undefined || value === undefined) continue
+				for (let inPage = 0; inPage < block; inPage += 1) {
+					const offset = (pageIndex * BATCH_BLOCK + inPage) * carrier.span
+					readCacheRow(source, layer, false, inPage, key, offset, carrier.span)
+					readCacheRow(source, layer, true, inPage, value, offset, carrier.span)
+				}
+			}
+		}
+	}
+	const result = [keys, values] as const
+	Object.defineProperty(owner, slot, {
+		value: { carrier, unpacked: result },
+		enumerable: false,
+		configurable: true,
+	})
+	return result
+}
+
+/**
+ * Reads and validates the non-enumerable compact packed cache carrier attached to a `CacheState`,
+ * returning `undefined` when absent or malformed.
+ *
+ * @param state - The cache state object to inspect
+ * @returns The validated packed carrier, or `undefined`
+ *
+ * @example
+ * ```ts
+ * readPackedCache({ rows: 1, keys: [], values: [] }) // undefined
+ * ```
+ */
+export function readPackedCache(state: object): PackedCacheCarrier | undefined {
+	const raw: unknown = Reflect.get(state, Symbol.for('@orkestrel/infer:packedCache'))
+	if (!isRecord(raw)) return undefined
+	const { layout, format, rows, layers, span, stride } = raw
+	if (
+		!isCacheFormat(format) ||
+		format === 'F32' ||
+		!isPositiveInteger(rows) ||
+		!isPositiveInteger(layers) ||
+		!isPositiveInteger(span) ||
+		!isPositiveInteger(stride)
+	) {
+		return undefined
+	}
+	const minStride = computeCacheRowBytes(span, format)
+	if (!isSafeInteger(minStride) || stride < minStride) return undefined
+	const expectedBytes = layers * 2 * rows * stride
+	if (!isSafeInteger(expectedBytes)) return undefined
+	if (layout === 'contiguous' && isArrayBuffer(raw.buffer) && !raw.buffer.detached) {
+		if (raw.buffer.byteLength !== expectedBytes) return undefined
+		return { layout, format, rows, layers, span, stride, buffer: raw.buffer }
+	}
+	if (
+		layout === 'pages' &&
+		isArray(raw.pages) &&
+		raw.pages.length === Math.ceil(rows / BATCH_BLOCK) &&
+		raw.pages.every(
+			(item, index): item is Uint8Array<ArrayBuffer> =>
+				isUint8Array(item) &&
+				isArrayBuffer(item.buffer) &&
+				!item.buffer.detached &&
+				item.byteLength === layers * 2 * Math.min(BATCH_BLOCK, rows - index * BATCH_BLOCK) * stride,
+		)
+	) {
+		return { layout, format, rows, layers, span, stride, pages: raw.pages }
+	}
+	return undefined
+}
+
+/**
+ * Wraps a validated compact packed cache carrier in a `CacheState` whose `keys` and `values`
+ * materialize lazily on read while preserving the raw non-enumerable carrier.
+ *
+ * @param wire - The packed cache carrier to wrap
+ * @returns A `CacheState` carrying the raw packed bytes on `Symbol.for('@orkestrel/infer:packedCache')`
+ *
+ * @example
+ * ```ts
+ * const wire: PackedCacheWire = { packed: true, layout: 'contiguous', format: 'F16', rows: 1, layers: 1, span: 4, stride: 8, buffer: new ArrayBuffer(16) }
+ * const state = createLazyPackedCacheState(wire)
+ * state.rows === 1 // true
+ * ```
+ */
+export function createLazyPackedCacheState(wire: PackedCacheWire): CacheState {
+	const carrier: PackedCacheCarrier =
+		wire.layout === 'contiguous'
+			? Object.freeze({
+					layout: 'contiguous' as const,
+					format: wire.format,
+					rows: wire.rows,
+					layers: wire.layers,
+					span: wire.span,
+					stride: wire.stride,
+					buffer: wire.buffer,
+				})
+			: Object.freeze({
+					layout: 'pages' as const,
+					format: wire.format,
+					rows: wire.rows,
+					layers: wire.layers,
+					span: wire.span,
+					stride: wire.stride,
+					pages: wire.pages,
+				})
+	const state: {
+		readonly rows: number
+		readonly delta?: DeltaState
+		keys: readonly Float32Array[]
+		values: readonly Float32Array[]
+	} = {
+		rows: wire.rows,
+		keys: [],
+		values: [],
+		...(wire.delta === undefined ? {} : { delta: wire.delta }),
+	}
+	Object.defineProperties(state, {
+		keys: {
+			enumerable: true,
+			configurable: true,
+			get: () => unpackPackedCache(state, carrier)[0],
+		},
+		values: {
+			enumerable: true,
+			configurable: true,
+			get: () => unpackPackedCache(state, carrier)[1],
+		},
+		[Symbol.for('@orkestrel/infer:packedCache')]: {
+			value: carrier,
+			enumerable: false,
+			writable: false,
+			configurable: false,
+		},
+	})
+	return state
+}
+
+/**
  * Refuses a draft file's shape that does not fit the backbone it would propose for, with the
  * `BINDING` code, naming every fault in one refusal.
  *
@@ -29119,7 +29339,8 @@ export function buildAttendPass(
 						? 1
 						: 0
 	const useGroupedFast = variantCode === 1 || (variantCode === 0 && (mode === 2 || mode === 3))
-	const groupItems = useGroupedFast ? count * Math.ceil(heads / Math.max(1, ratio)) : count * heads
+	const qTiles = useGroupedFast && mode === 3 ? Math.ceil(count / 16) : count
+	const groupItems = useGroupedFast ? qTiles * Math.ceil(heads / Math.max(1, ratio)) : count * heads
 	const baseParameters = [
 		query.offset,
 		query.stride,
@@ -33513,7 +33734,19 @@ export async function readAdapter(
 			left.layer - right.layer ||
 			ADAPTER_TARGETS.indexOf(left.target) - ADAPTER_TARGETS.indexOf(right.target),
 	)
-	const pairs: AdapterPair[] = []
+	const validated: Array<{
+		readonly name: string
+		readonly layer: number
+		readonly target: AdapterTarget
+		readonly columns: number
+		readonly rows: number
+		readonly rank: number
+		readonly experts?: number
+		readonly a: GGUFTensor
+		readonly b: GGUFTensor
+		readonly downCount: number
+		readonly upCount: number
+	}> = []
 	for (const [name, entry] of ordered) {
 		if (entry.a === undefined || entry.b === undefined) {
 			throw new InferError(
@@ -33536,37 +33769,91 @@ export async function readAdapter(
 				{ code: 'FORMAT', context: { name, rankA, rankB, expertsA, expertsB } },
 			)
 		}
-		const startA = header.offset + entry.a.offset
-		const down = widenTensor(
-			bytes.subarray(startA, startA + computeTensorBytes(entry.a)),
-			entry.a.format,
-		)
-		const startB = header.offset + entry.b.offset
-		const up = widenTensor(
-			bytes.subarray(startB, startB + computeTensorBytes(entry.b)),
-			entry.b.format,
-		)
+		const experts = expertsA ?? 1
+		validated.push({
+			name,
+			layer: entry.layer,
+			target: entry.target,
+			columns,
+			rows,
+			rank: rankA,
+			...(expertsA === undefined ? {} : { experts: expertsA }),
+			a: entry.a,
+			b: entry.b,
+			downCount: experts * rankA * columns,
+			upCount: experts * rows * rankA,
+		})
+	}
+	const totalElems = validated.reduce((sum, item) => sum + item.downCount + item.upCount, 0)
+	const slab = new Float32Array(totalElems)
+	const pairs: AdapterPair[] = []
+	let cursor = 0
+	for (let index = 0; index < validated.length; index += 1) {
+		const item = validated[index]
+		if (item === undefined) continue
+		const down = slab.subarray(cursor, cursor + item.downCount)
+		cursor += item.downCount
+		const up = slab.subarray(cursor, cursor + item.upCount)
+		cursor += item.upCount
+		for (const [tensor, target] of [
+			[item.a, down],
+			[item.b, up],
+		] as const) {
+			const start = header.offset + tensor.offset
+			const slice = bytes.subarray(start, start + computeTensorBytes(tensor))
+			if (tensor.format === 'F32') {
+				const view = new DataView(slice.buffer, slice.byteOffset, slice.byteLength)
+				for (let elem = 0; elem < target.length; elem += 1) {
+					target[elem] = view.getFloat32(4 * elem, true)
+				}
+			} else if (tensor.format === 'BF16') {
+				const halves =
+					LITTLE_ENDIAN && slice.byteOffset % 2 === 0
+						? new Uint16Array(slice.buffer, slice.byteOffset, target.length)
+						: Uint16Array.from(
+								{ length: target.length },
+								(_, elem) => (slice[2 * elem] ?? 0) | ((slice[2 * elem + 1] ?? 0) << 8),
+							)
+				const bits = new Uint32Array(target.buffer, target.byteOffset, target.length)
+				for (let elem = 0; elem < target.length; elem += 1) {
+					bits[elem] = (halves[elem] ?? 0) << 16
+				}
+			} else if (tensor.format === 'F16') {
+				const halves =
+					LITTLE_ENDIAN && slice.byteOffset % 2 === 0
+						? new Uint16Array(slice.buffer, slice.byteOffset, target.length)
+						: Uint16Array.from(
+								{ length: target.length },
+								(_, elem) => (slice[2 * elem] ?? 0) | ((slice[2 * elem + 1] ?? 0) << 8),
+							)
+				for (let elem = 0; elem < target.length; elem += 1) {
+					target[elem] = widenHalf(halves[elem] ?? 0)
+				}
+			} else {
+				target.set(widenTensor(slice, tensor.format))
+			}
+		}
 		if (!down.every(Number.isFinite) || !up.every(Number.isFinite)) {
 			throw new InferError(
-				`The adapter pair ${quoteFaultText(name)} holds a non-finite weight value.`,
-				{ code: 'FORMAT', context: { name } },
+				`The adapter pair ${quoteFaultText(item.name)} holds a non-finite weight value.`,
+				{ code: 'FORMAT', context: { name: item.name } },
 			)
 		}
-		const spec = ADAPTER_TARGET_SPECS[entry.target]
+		const spec = ADAPTER_TARGET_SPECS[item.target]
 		pairs.push(
 			Object.freeze({
-				name,
-				layer: entry.layer,
+				name: item.name,
+				layer: item.layer,
 				group: spec.group,
 				slot: spec.slot,
-				target: entry.target,
-				columns,
-				rows,
-				rank: rankA,
+				target: item.target,
+				columns: item.columns,
+				rows: item.rows,
+				rank: item.rank,
 				alpha,
 				down,
 				up,
-				...(expertsA === undefined ? {} : { experts: expertsA }),
+				...(item.experts === undefined ? {} : { experts: item.experts }),
 			}),
 		)
 	}
@@ -39302,9 +39589,10 @@ export function fusePasses(
 			if (variant === 0) {
 				const ratio = Math.max(1, p0.parameters[11] ?? 1)
 				const kvGroups = Math.ceil(heads / ratio)
+				const qTiles = mode === 3 ? Math.ceil(count / 16) : count
 				output.push({
 					...p0,
-					groups: computePassGroups(count * kvGroups, limits),
+					groups: computePassGroups(qTiles * kvGroups, limits),
 					parameters: [...p0.parameters.slice(0, 14), 1, ...p0.parameters.slice(15)],
 				})
 				cursor[0] = i + 1

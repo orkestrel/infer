@@ -5,6 +5,7 @@ import { admitValue, createContract, parseJSON, schemaToShape } from '@orkestrel
 import { captureError, createRecorder, requireValue } from '@orkestrel/test'
 import {
 	Adapter,
+	ADAPTER_RANK_LIMIT,
 	ADAPTER_SUM_LIMIT,
 	Backbone,
 	BackbonePool,
@@ -3350,6 +3351,28 @@ describe('InferProvider prefix', () => {
 					}),
 			),
 		).toMatchObject({ code: 'BINDING' })
+		expect(
+			captureError(
+				() =>
+					new InferProvider({
+						backbone,
+						adapters: {
+							wide: new Adapter({
+								digest: 'e'.repeat(64),
+								family: 'llama',
+								alpha: 4,
+								base: options.digest,
+								pairs: [
+									buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', ADAPTER_RANK_LIMIT + 1, 4, 19),
+								],
+							}),
+						},
+					}),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { adapter: 'wide', rank: ADAPTER_RANK_LIMIT + 1, limit: ADAPTER_RANK_LIMIT },
+		})
 
 		// Explicit adapt() updates provider.adapter while keeping model base-pinned.
 		await provider.adapt(adapterA)
@@ -4502,4 +4525,28 @@ describe('InferProvider measure', () => {
 			expect([recording.multiplies.count, decoder.multiplies.count]).toStrictEqual([0, 0])
 		},
 	)
+
+	it('refuses solo adapters exceeding ADAPTER_RANK_LIMIT on direct provider.adapt calls', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		const backbone = new Backbone(options)
+		onTestFinished(() => backbone.destroy())
+		const provider = new InferProvider({ backbone, template: 'hi' })
+		const wide = new Adapter({
+			digest: 'e'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [
+				buildAdapterPair(options.context.architecture, 0, 'attn_q', ADAPTER_RANK_LIMIT + 1, 4, 19),
+			],
+		})
+		await expect(provider.adapt(wide)).rejects.toMatchObject({
+			code: 'ARGUMENT',
+			context: { rank: ADAPTER_RANK_LIMIT + 1, limit: ADAPTER_RANK_LIMIT },
+		})
+		await expect(provider.adapt([wide])).rejects.toMatchObject({
+			code: 'ARGUMENT',
+			context: { rank: ADAPTER_RANK_LIMIT + 1, limit: ADAPTER_RANK_LIMIT },
+		})
+	})
 })

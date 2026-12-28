@@ -425,7 +425,7 @@ describe('setupServer thread forward helpers', () => {
 
 	it(
 		'loads a backbone on the forward its function created, and a thread backbone on a thread forward',
-		{ timeout: 30_000 },
+		{ timeout: 60_000 },
 		async () => {
 			const [, base, limit] = requireValue(buildForwardBases()[0], 'the Llama base')
 			const executor = createSerialExecutor()

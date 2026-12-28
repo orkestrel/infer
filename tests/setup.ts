@@ -186,6 +186,7 @@ import {
 	importBase,
 	importTensors,
 	interleaveRotary,
+	isForwardRequest,
 	joinBytes,
 	listLlamaTensors,
 	LLAMA_TENSORS,
@@ -300,8 +301,10 @@ import {
 	arrayOf,
 	attempt,
 	createContract,
+	isArray,
 	isBoolean,
 	isFiniteNumber,
+	isRecord,
 	isString,
 	literalOf,
 	parseJSON,
@@ -24693,6 +24696,139 @@ export function buildQ8SlotTestBase(
 }
 
 /**
+ * Builds a minimal 4-layer hybrid `qwen35` model (`F32` weights) whose attention layers carry a
+ * 32-aligned head width (`32`) and 64-aligned KV span (`2 * 32 = 64`) for `Q8_0` KV cache tests.
+ *
+ * @returns The generated GGUF model bytes
+ */
+export function buildQ8HybridSlotTestBase(): Uint8Array<ArrayBuffer> {
+	const dimension = 32
+	const width = 64
+	const queries = 4
+	const groups = 2
+	const head = 32
+	const keys = 2
+	const values = 4
+	const state = 16
+	const rows = 264
+	const inner = values * state
+	const channels = (2 * keys + values) * state
+	const records = buildHybridTensors(
+		4,
+		{ 'output_norm.weight': [dimension], 'token_embd.weight': [dimension, rows] },
+		{
+			'attn_norm.weight': [dimension],
+			'attn_qkv.weight': [dimension, channels],
+			'attn_gate.weight': [dimension, inner],
+			'ssm_beta.weight': [dimension, values],
+			'ssm_alpha.weight': [dimension, values],
+			'ssm_dt.bias': [values],
+			ssm_a: [values],
+			'ssm_conv1d.weight': [4, channels],
+			'ssm_norm.weight': [state],
+			'ssm_out.weight': [inner, dimension],
+			'post_attention_norm.weight': [dimension],
+			'ffn_gate.weight': [dimension, width],
+			'ffn_up.weight': [dimension, width],
+			'ffn_down.weight': [width, dimension],
+		},
+		{
+			'attn_norm.weight': [dimension],
+			'attn_q.weight': [dimension, 2 * queries * head],
+			'attn_k.weight': [dimension, groups * head],
+			'attn_v.weight': [dimension, groups * head],
+			'attn_q_norm.weight': [head],
+			'attn_k_norm.weight': [head],
+			'attn_output.weight': [queries * head, dimension],
+			'post_attention_norm.weight': [dimension],
+			'ffn_gate.weight': [dimension, width],
+			'ffn_up.weight': [dimension, width],
+			'ffn_down.weight': [width, dimension],
+		},
+		'F32',
+	)
+	const random = seededRandom(17)
+	const data = joinBytes(
+		records.map((record, index) => {
+			const suffix = record.name.replace(/^blk\.\d+\./u, '')
+			const draw = requireValue(TINY_HYBRID_DRAWS[suffix], `a draw for ${suffix}`)
+			const drawn = drawHybridValues(random, computeElements(record.dimensions), draw)
+			const scaled =
+				suffix === 'attn_qkv.weight'
+					? drawn.map((value, at) => {
+							const line = Math.floor(at / dimension) - 2 * keys * state
+							return line >= 0 && Math.floor(line / state) % 2 === 0
+								? value * TINY_HYBRID_FAINT
+								: value
+						})
+					: drawn
+			const bytes = new Uint8Array(scaled.buffer)
+			const next = records[index + 1]
+			const end = next === undefined ? bytes.length : next.offset - record.offset
+			return joinBytes([bytes, new Uint8Array(end - bytes.length)])
+		}),
+	)
+	return buildGGUF(
+		buildHybridMetadata([
+			['qwen35.attention.head_count', { encoding: 'uint32', value: queries }],
+			['qwen35.attention.head_count_kv', { encoding: 'uint32', value: groups }],
+			['qwen35.attention.key_length', { encoding: 'uint32', value: head }],
+			['qwen35.attention.value_length', { encoding: 'uint32', value: head }],
+			['qwen35.ssm.state_size', { encoding: 'uint32', value: state }],
+			['qwen35.ssm.inner_size', { encoding: 'uint32', value: inner }],
+			['qwen35.rope.freq_base', { encoding: 'float32', value: 10_000_000 }],
+		]),
+		records,
+		data,
+	)
+}
+
+/**
+ * Builds a minimal 1-layer Llama model (`F32` weights) matching `1.06B`'s `head = 64` and `ratio = 4`
+ * GQA geometry (`hidden = 256`, `queries = 4`, `groups = 1`, `span = 64`) for `D2a` and `P1` tests.
+ *
+ * @returns The imported GGUF model bytes
+ */
+export function buildQ8Head64TestBase(): Uint8Array<ArrayBuffer> {
+	const hidden = 256
+	const kv = 64
+	const ffn = 512
+	const specs: ReadonlyArray<readonly [string, readonly number[]]> = [
+		['model.embed_tokens.weight', [264, hidden]],
+		['model.layers.0.input_layernorm.weight', [hidden]],
+		['model.layers.0.self_attn.q_proj.weight', [hidden, hidden]],
+		['model.layers.0.self_attn.k_proj.weight', [kv, hidden]],
+		['model.layers.0.self_attn.v_proj.weight', [kv, hidden]],
+		['model.layers.0.self_attn.o_proj.weight', [hidden, hidden]],
+		['model.layers.0.post_attention_layernorm.weight', [hidden]],
+		['model.layers.0.mlp.gate_proj.weight', [ffn, hidden]],
+		['model.layers.0.mlp.up_proj.weight', [ffn, hidden]],
+		['model.layers.0.mlp.down_proj.weight', [hidden, ffn]],
+		['model.norm.weight', [hidden]],
+	]
+	return importBase(
+		buildFixtureSafetensors(
+			specs.map(([name, shape], index) => {
+				const count = shape.reduce((acc, dim) => acc * dim, 1)
+				const vals = Float32Array.from(buildFixtureValues(index, count), (v) =>
+					name.endsWith('norm.weight') ? 1 + v / 120 : v / 256,
+				)
+				return { name, dtype: 'F32' as const, shape, bytes: new Uint8Array(vals.buffer) }
+			}),
+		),
+		buildFixtureTokenizerJSON(),
+		buildConfigJSON({
+			hidden_size: hidden,
+			intermediate_size: ffn,
+			num_attention_heads: 4,
+			num_key_value_heads: 1,
+			num_hidden_layers: 1,
+			max_position_embeddings: 128,
+		}),
+	)
+}
+
+/**
  * Creates an in-memory mock `GPUDevice` with byte-backed buffers, copy tracking, compiled shader
  * label recording, and bind-group entry inspection for CPU-only WebGPU unit tests.
  *
@@ -25061,5 +25197,53 @@ export function createValidatedMockDevice(limits: {
 	return {
 		device,
 		report,
+	}
+}
+
+/**
+ * Wraps a `MessagePort` to record outbound `adapt` payloads and per-`batch` page-buffer uploads.
+ */
+export function createRecordingPort(port: MessagePort): {
+	readonly port: {
+		readonly postMessage: (message: unknown, transfer?: Transferable[]) => void
+		readonly addEventListener: (type: 'message', listener: (event: MessageEvent) => void) => void
+		readonly removeEventListener: (type: 'message', listener: (event: MessageEvent) => void) => void
+		readonly start: () => void
+		readonly close: () => void
+	}
+	readonly adapt: RecorderInterface<readonly [input: unknown]>
+	readonly batchWithBuffer: RecorderInterface<readonly [count: number]>
+} {
+	const adapt = createRecorder<readonly [input: unknown]>()
+	const batchWithBuffer = createRecorder<readonly [count: number]>()
+	return {
+		port: {
+			postMessage: (message: unknown, transfer?: Transferable[]) => {
+				if (isForwardRequest(message) && message.command === 'adapt') {
+					adapt.handler(message.input)
+				}
+				if (isForwardRequest(message) && message.command === 'batch') {
+					const spans =
+						isRecord(message.input) && isArray(message.input.spans) ? message.input.spans : []
+					const count = spans.reduce<number>((total, span) => {
+						const pages = isRecord(span) && isArray(span.pages) ? span.pages : []
+						return (
+							total + pages.filter((page) => isRecord(page) && page.buffer !== undefined).length
+						)
+					}, 0)
+					batchWithBuffer.handler(count)
+				}
+				if (transfer !== undefined) port.postMessage(message, transfer)
+				else port.postMessage(message)
+			},
+			addEventListener: (type: 'message', listener: (event: MessageEvent) => void) =>
+				port.addEventListener(type, listener),
+			removeEventListener: (type: 'message', listener: (event: MessageEvent) => void) =>
+				port.removeEventListener(type, listener),
+			start: () => port.start(),
+			close: () => port.close(),
+		},
+		adapt,
+		batchWithBuffer,
 	}
 }

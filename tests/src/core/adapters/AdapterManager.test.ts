@@ -1,6 +1,6 @@
 import type { AdapterInterface } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
-import { Adapter, AdapterManager, buildAdapterSum } from '@src/core'
+import { Adapter, ADAPTER_RANK_LIMIT, AdapterManager, buildAdapterSum } from '@src/core'
 import { describe, expect, it } from 'vitest'
 import { buildAdapterPair, TINY_ARCHITECTURE, TINY_HYBRID_ARCHITECTURE } from '../../../setup.js'
 
@@ -199,5 +199,131 @@ describe('AdapterManager', () => {
 		const manager = new AdapterManager({ architecture: TINY_ARCHITECTURE })
 		manager.add('open', adapter)
 		expect(manager.get('open')).toBe(adapter)
+	})
+
+	it('refuses solo adapters over ADAPTER_RANK_LIMIT while admitting rank 16 and preserving BINDING precedence', () => {
+		const events: Array<{
+			readonly removed: readonly string[]
+			readonly replacement: string | undefined
+		}> = []
+		const manager = new AdapterManager({
+			architecture: TINY_ARCHITECTURE,
+			base: BASE,
+			change: (removed, replacement) => {
+				events.push({
+					removed: removed.map((item) => item.digest),
+					replacement: replacement?.digest,
+				})
+			},
+		})
+		const valid = new Adapter({
+			digest: DIGEST_A,
+			family: 'llama',
+			alpha: 4,
+			base: BASE,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', ADAPTER_RANK_LIMIT, 4, 7)],
+		})
+		const tooWide17 = new Adapter({
+			digest: DIGEST_B,
+			family: 'llama',
+			alpha: 4,
+			base: BASE,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', ADAPTER_RANK_LIMIT + 1, 4, 7)],
+		})
+		const tooWide32 = new Adapter({
+			digest: DIGEST_C,
+			family: 'llama',
+			alpha: 4,
+			base: BASE,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2 * ADAPTER_RANK_LIMIT, 4, 7)],
+		})
+		const wrongBaseWide = new Adapter({
+			digest: 'd'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: 'e'.repeat(64),
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2 * ADAPTER_RANK_LIMIT, 4, 7)],
+		})
+		const wrongFamilyWide = new Adapter({
+			digest: 'f'.repeat(64),
+			family: 'qwen35',
+			alpha: 4,
+			base: BASE,
+			pairs: [
+				buildAdapterPair(TINY_HYBRID_ARCHITECTURE, 0, 'attn_qkv', 2 * ADAPTER_RANK_LIMIT, 4, 7),
+			],
+		})
+		manager.add('ok', valid)
+		expect(manager.get('ok')).toBe(valid)
+		expect(captureError(() => manager.add('wide17', tooWide17))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { adapter: 'wide17', rank: ADAPTER_RANK_LIMIT + 1, limit: ADAPTER_RANK_LIMIT },
+		})
+		expect(captureError(() => manager.add('wide32', tooWide32))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { adapter: 'wide32', rank: 2 * ADAPTER_RANK_LIMIT, limit: ADAPTER_RANK_LIMIT },
+		})
+		expect(captureError(() => manager.replace('ok', tooWide32))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { adapter: 'ok', rank: 2 * ADAPTER_RANK_LIMIT, limit: ADAPTER_RANK_LIMIT },
+		})
+		expect(manager.get('ok')).toBe(valid)
+		expect(events).toStrictEqual([])
+		expect(
+			captureError(
+				() =>
+					new AdapterManager({
+						architecture: TINY_ARCHITECTURE,
+						base: BASE,
+						adapters: { seeded: tooWide17 },
+					}),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { adapter: 'seeded', rank: ADAPTER_RANK_LIMIT + 1, limit: ADAPTER_RANK_LIMIT },
+		})
+		expect(captureError(() => manager.add('badBase', wrongBaseWide))).toMatchObject({
+			code: 'BINDING',
+		})
+		expect(captureError(() => manager.add('badFamily', wrongFamilyWide))).toMatchObject({
+			code: 'BINDING',
+		})
+		expect(
+			captureError(() =>
+				Reflect.apply(manager.add, manager, [
+					'badPairs',
+					{
+						digest: DIGEST_B,
+						family: 'llama',
+						alpha: 4,
+						scale: 1,
+						pairs: {},
+						scaled: () => valid,
+					},
+				]),
+			),
+		).toMatchObject({ code: 'ARGUMENT', context: { adapter: 'badPairs' } })
+		const unconfigured = new AdapterManager()
+		for (const [label, badPair] of [
+			['nullPair', null],
+			['nanRank', { rank: Number.NaN }],
+			['zeroRank', { rank: 0 }],
+		] as const) {
+			expect(
+				captureError(() =>
+					Reflect.apply(unconfigured.add, unconfigured, [
+						label,
+						{
+							digest: DIGEST_B,
+							family: 'llama',
+							alpha: 4,
+							scale: 1,
+							pairs: [badPair],
+							scaled: () => valid,
+						},
+					]),
+				),
+			).toMatchObject({ code: 'ARGUMENT', context: { adapter: label } })
+		}
 	})
 })

@@ -4764,11 +4764,10 @@ describe('Backbone prefix snapshots', () => {
 			await collectGeneration(backbone.generate(one, { limit: 1, prefix: [4, 7] }))
 			const before = recording.commands.calls.length
 			const [drawn] = await collectGeneration(backbone.generate(two, { limit: 1, prefix: [4, 12] }))
-			// No snapshot fits the budget, so each step's saves keep none; the second step still continues
-			// the 9 rows the first left live, as a step that names no boundary does.
+			// No snapshot fits the budget, so save is skipped before readback; the second step still
+			// continues the 9 rows the first left live, as a step that names no boundary does.
 			expect(recording.commands.calls.slice(before)).toStrictEqual([
 				['predict', 9],
-				['save', 12],
 				['predict', 12],
 			])
 			const [coldDrawn] = await collectGeneration(cold.generate(two, { limit: 1 }))
@@ -4798,7 +4797,6 @@ describe('Backbone prefix snapshots', () => {
 		// the step continues those 7, and the 4 head rows run in no forward again.
 		expect(recording.commands.calls.slice(before)).toStrictEqual([
 			['predict', 7],
-			['save', 10],
 			['predict', 10],
 		])
 		const [coldDrawn] = await collectGeneration(cold.generate(two, { limit: 1 }))
@@ -6215,5 +6213,43 @@ describe('Backbone forced ids', () => {
 		expect(cached).toStrictEqual(cold)
 		expect(scripted.calls.calls[forwards]?.[1]).toBeGreaterThan(0)
 		expect(heard.calls[before]?.[2]).toBe(forwards + 1)
+	})
+
+	it('reuses live KV across distinct slot ids when slots is 1 and bindings exceeds 1', async () => {
+		const options = await createBackboneOptions(BASE, 16)
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const rec = createRecordingForward(inner)
+		const backbone = new Backbone({
+			...options,
+			forward: rec.forward,
+			slots: 1,
+			bindings: 2,
+		})
+		onTestFinished(() => backbone.destroy())
+		await collectGeneration(backbone.generate([1, 2, 3, 4], { slot: 'uuid-1', limit: 1 }))
+		const before = rec.commands.count
+		await collectGeneration(backbone.generate([1, 2, 3, 4, 5], { slot: 'uuid-2', limit: 1 }))
+		const firstPredict = rec.commands.calls.slice(before).find(([op]) => op === 'predict')
+		expect(firstPredict?.[1]).toBe(4)
+	})
+
+	it('skips forward.save when attention rows exceed budget', async () => {
+		const options = await createBackboneOptions(BASE, 16)
+		const inner = new KernelForward(pickKernelForwardOptions(options))
+		const rec = createRecordingForward(inner)
+		const backbone = new Backbone({
+			...options,
+			forward: rec.forward,
+			slots: 2,
+			bindings: 2,
+			prefixes: 1,
+			budget: 1,
+		})
+		onTestFinished(() => backbone.destroy())
+		await collectGeneration(
+			backbone.generate([1, 2, 3, 4, 5], { slot: 's1', limit: 1, prefix: [2] }),
+		)
+		await collectGeneration(backbone.generate([5, 6, 7], { slot: 's2', limit: 1 }))
+		expect(rec.commands.calls.filter(([op]) => op === 'save')).toHaveLength(0)
 	})
 })

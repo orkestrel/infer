@@ -386,6 +386,22 @@ describe('isAdapterPair', () => {
 				...createHostileValues(),
 			].some((value) => isAdapterPair(value)),
 		).toBe(false)
+		const reads = { down: 0, up: 0 }
+		const { down, up, ...rest } = pair
+		expect(
+			isAdapterPair({
+				...rest,
+				get down() {
+					reads.down += 1
+					return down
+				},
+				get up() {
+					reads.up += 1
+					return up
+				},
+			}),
+		).toBe(true)
+		expect(reads).toStrictEqual({ down: 1, up: 1 })
 	})
 })
 

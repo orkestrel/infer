@@ -19,6 +19,7 @@ import type {
 	ForwardPort,
 	ForwardValueReply,
 	LoadCommand,
+	PackedCacheWire,
 	PortForwardOptions,
 	PredictCommand,
 	PrefillResult,
@@ -37,6 +38,7 @@ import type {
 	ShiftCommand,
 } from '../types.js'
 import {
+	arrayOf,
 	isArray,
 	isFiniteNumber,
 	isFunction,
@@ -50,6 +52,7 @@ import {
 	optionFaultToError,
 	requiredOption,
 	resolveOptions,
+	unionOf,
 } from '@orkestrel/contract'
 import { isTimeoutSignal } from '@orkestrel/timeout'
 import { FORWARD_IMAGE_LIMIT } from '../constants.js'
@@ -57,12 +60,15 @@ import { InferError, isInferError } from '../errors.js'
 import {
 	adapterToOptions,
 	applyBatchPageRows,
+	checkCount,
 	checkDestroyed,
 	collectBuffers,
 	computeDeltaStamp,
 	computeMixers,
 	countSequenceRows,
+	createLazyPackedCacheState,
 	matchesDeltaStamp,
+	readPackedCache,
 	renderNumber,
 	resolveThreadTimeout,
 	sectionToOptions,
@@ -71,6 +77,7 @@ import {
 	isAdvanceResult,
 	isCacheState,
 	isForwardReply,
+	isPackedCacheWire,
 	isPrefillResult,
 	isRoundResult,
 	isScoreResult,
@@ -132,6 +139,9 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 	readonly #images = new Set<Digest>()
 	readonly #pageOrder = new Map<number, ArrayBuffer>()
 	readonly #deltaStates = new Map<number, DeltaState>()
+	readonly #adapters = new Map<Digest, readonly Digest[]>()
+	readonly #adapterLimit: number
+	readonly #bindingLimit: number
 	#pages = new WeakMap<ArrayBuffer, { readonly id: number; readonly rows: number }>()
 	#deltas = new WeakMap<
 		DeltaState,
@@ -147,8 +157,9 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 	/**
 	 * Creates the calling side of a forward worker that has answered ready.
 	 *
-	 * @param options - The port, the calling side's context, the initial adapter's digest, the stop
-	 * slot, the worker's failure signal, its termination, and the destroy's bound (default
+	 * @param options - The port, the calling side's context, the initial adapter's digest and
+	 * member digests, the pooled adapter and binding cache bounds (each default `1`), the stop slot,
+	 * the worker's failure signal, its termination, and the destroy's bound (default
 	 * `THREAD_TIMEOUT`)
 	 */
 	constructor(options: PortForwardOptions) {
@@ -168,7 +179,10 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 						'limit' in value,
 				),
 				adapter: optionalOption(isString),
+				members: optionalOption(arrayOf(isString)),
 				patch: optionalOption(isString),
+				adapters: optionalOption(isNumber),
+				bindings: optionalOption(isNumber),
 				stop: optionalOption(isSharedArrayBuffer),
 				signal: optionalOption(isTimeoutSignal),
 				terminate: optionalOption((value): value is NonNullable<PortForwardOptions['terminate']> =>
@@ -186,6 +200,12 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 						cause,
 					})
 				},
+				check: (candidate) => {
+					if (candidate.adapters !== undefined)
+						checkCount(candidate.adapters, 'A port forward', 'adapters')
+					if (candidate.bindings !== undefined)
+						checkCount(candidate.bindings, 'A port forward', 'bindings')
+				},
 				compute: (candidate) => ({
 					timeout: resolveThreadTimeout(candidate.timeout),
 				}),
@@ -194,10 +214,18 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 		const { port, context, stop, signal } = resolved
 		this.#port = port
 		this.#context = context
+		this.#adapterLimit = resolved.adapters ?? 1
+		this.#bindingLimit = resolved.bindings ?? 1
 		this.#stop = stop === undefined ? undefined : new Int32Array(stop)
 		this.#terminate = resolved.terminate
 		this.#timeout = resolved.timeout
 		this.#adapter = resolved.adapter
+		if (resolved.adapter !== undefined) {
+			this.#adapters.set(
+				resolved.adapter,
+				resolved.members === undefined ? [] : Array.from(resolved.members),
+			)
+		}
 		this.#listener = this.#receive.bind(this)
 		port.addEventListener('message', this.#listener)
 		port.start?.()
@@ -369,20 +397,91 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 	/**
 	 * Copies the cache rows the worker's blocks hold of a sequence's first `rows` rows.
 	 *
+	 * @remarks
+	 * For packed `Q8_0` and `F16` caches with `rows > 0`, the worker returns a compact
+	 * `PackedCacheWire` that this forward wraps through `createLazyPackedCacheState`, preserving the
+	 * non-enumerable carrier so `keys` and `values` materialize lazily only when read.
+	 *
 	 * @param command - The number of cache rows to copy
 	 * @returns A fresh copy of those rows, and of the delta blocks' state after them
 	 */
 	async save(command: SaveCommand): Promise<CacheState> {
-		return this.#send('save', { rows: command.rows }, () => undefined, isCacheState)
+		const raw = await this.#send(
+			'save',
+			{ rows: command.rows },
+			() => undefined,
+			unionOf(isCacheState, isPackedCacheWire),
+		)
+		return isPackedCacheWire(raw) ? createLazyPackedCacheState(raw) : raw
 	}
 
 	/**
-	 * Writes a saved copy back through the worker, sending it as a copy, so the caller's arrays keep
-	 * their bytes.
+	 * Writes a saved copy back through the worker, sending compact packed `Q8_0`/`F16` bytes when
+	 * present so neither side materializes `Float32Array` key or value arrays.
 	 *
 	 * @param command - The copy to write back
 	 */
 	async load(command: LoadCommand): Promise<void> {
+		const packed = readPackedCache(command.state)
+		if (
+			packed !== undefined &&
+			packed.format !== 'F32' &&
+			packed.rows > 0 &&
+			packed.rows === command.state.rows
+		) {
+			const transfer: Transferable[] = []
+			const delta =
+				command.state.delta === undefined
+					? undefined
+					: {
+							past: command.state.delta.past,
+							windows: command.state.delta.windows.map((window) => {
+								const copy = window.slice()
+								transfer.push(copy.buffer)
+								return copy
+							}),
+							matrices: command.state.delta.matrices.map((matrix) => {
+								const copy = matrix.slice()
+								transfer.push(copy.buffer)
+								return copy
+							}),
+						}
+			if (packed.layout === 'contiguous') {
+				const buffer = packed.buffer.slice(0)
+				transfer.push(buffer)
+				const wire: PackedCacheWire = {
+					packed: true,
+					layout: 'contiguous',
+					format: packed.format,
+					rows: packed.rows,
+					layers: packed.layers,
+					span: packed.span,
+					stride: packed.stride,
+					buffer,
+					...(delta === undefined ? {} : { delta }),
+				}
+				await this.#send('load', { state: wire }, () => undefined, isUndefined, transfer)
+				return
+			}
+			const pages = packed.pages.map((page) => {
+				const copy = page.slice()
+				transfer.push(copy.buffer)
+				return copy
+			})
+			const wire: PackedCacheWire = {
+				packed: true,
+				layout: 'pages',
+				format: packed.format,
+				rows: packed.rows,
+				layers: packed.layers,
+				span: packed.span,
+				stride: packed.stride,
+				pages,
+				...(delta === undefined ? {} : { delta }),
+			}
+			await this.#send('load', { state: wire }, () => undefined, isUndefined, transfer)
+			return
+		}
 		await this.#send('load', { state: command.state }, () => undefined, isUndefined)
 	}
 
@@ -401,11 +500,16 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 	 * weights.
 	 *
 	 * @remarks
-	 * When `command.adapter` carries the digest the worker holds, sends a `{ digest, scale }` update
-	 * transferring zero weight bytes. Otherwise projects the adapter through `adapterToOptions` and
-	 * transfers the projected copies. Clearing sends `{}`. Refuses a non-finite scale with the
-	 * `ARGUMENT` code, and the worker refuses a rescale of an adapter it does not hold with the
-	 * `BINDING` code. Every change forgets the batch pages and delta slots the worker held.
+	 * Tracks up to `options.adapters` (Default: 1) adapter digests in least-recently-used order so
+	 * swapping back to a pooled adapter sends `{ digest, scale }` transferring zero weight bytes,
+	 * evicting the oldest inactive entries when full. Otherwise projects the adapter through
+	 * `adapterToOptions` and transfers the projected copies. Clearing sends `{}` and drops the
+	 * pooled digest table when `options.adapters <= 1`, while keeping pooled digests resident when
+	 * `options.adapters > 1`. Refuses a non-finite scale with the `ARGUMENT` code, and the worker
+	 * refuses a rescale or rebind of an adapter it does not hold with the `BINDING` code. At
+	 * `options.bindings <= 1` (Default: 1), every change forgets the batch pages and delta slots the
+	 * worker held; at `options.bindings > 1`, the worker retains them while this forward advances its
+	 * epoch.
 	 *
 	 * @param command - The adapter command
 	 */
@@ -419,9 +523,11 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 		}
 		const { adapter } = command
 		if (adapter === undefined) {
-			this.#clear()
+			if (this.#bindingLimit <= 1) this.#clear()
+			else this.#epoch += 1
 			await this.#send('adapt', {}, () => undefined, isUndefined)
 			this.#adapter = undefined
+			if (this.#adapterLimit <= 1) this.#adapters.clear()
 			return
 		}
 		const scale = command.scale ?? adapter.scale
@@ -432,18 +538,23 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 			)
 		}
 		const resolved = scale === 0 ? 0 : scale
-		if (this.#adapter === adapter.digest) {
-			this.#clear()
+		const members = (adapter.members ?? []).map((member) => member.digest)
+		if (this.#adapters.has(adapter.digest)) {
+			if (this.#bindingLimit <= 1) this.#clear()
+			else this.#epoch += 1
 			await this.#send(
 				'adapt',
 				{ digest: adapter.digest, scale: resolved },
 				() => undefined,
 				isUndefined,
 			)
+			this.#adapter = adapter.digest
+			this.#keepAdapter(adapter.digest, members)
 			return
 		}
 		const options = adapterToOptions(adapter)
-		this.#clear()
+		if (this.#bindingLimit <= 1) this.#clear()
+		else this.#epoch += 1
 		await this.#send(
 			'adapt',
 			{ adapter: options, scale: resolved },
@@ -452,24 +563,33 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 			collectBuffers(options),
 		)
 		this.#adapter = adapter.digest
+		this.#keepAdapter(adapter.digest, members)
 	}
 
 	/**
 	 * Drops the adapter weights the worker's forward keeps resident for the named digests.
 	 *
 	 * @remarks
-	 * Resolves without work over a worker whose forward keeps no inactive adapter, such as the kernel
-	 * rung. The batch pages and delta slots the worker holds stay.
+	 * Drops both the named digests and any pooled compositions referencing an evicted member from
+	 * the local digest pool after the worker replies, keeping `PortForward` synchronized with
+	 * `ForwardWorker`. Resolves without work over a worker whose forward keeps no inactive adapter,
+	 * such as the kernel rung. The batch pages and delta slots the worker holds stay.
 	 *
 	 * @param command - The digests of the adapters to drop
 	 */
 	async evict(command: EvictCommand): Promise<void> {
+		const evicted = new Set(command.digests)
 		await this.#send(
 			'evict',
 			{ digests: Array.from(command.digests) },
 			() => undefined,
 			isUndefined,
 		)
+		for (const [digest, members] of Array.from(this.#adapters.entries())) {
+			if (evicted.has(digest) || members.some((member) => evicted.has(member))) {
+				this.#adapters.delete(digest)
+			}
+		}
 	}
 
 	/**
@@ -858,6 +978,17 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 			const next = this.#count + 1
 			this.#count = next
 			this.#port.postMessage({ id: next, command: 'abort', target: id })
+		}
+	}
+
+	// Records an adapter digest as most recently used, evicting oldest inactive entries past limit.
+	#keepAdapter(digest: Digest, members: readonly Digest[]): void {
+		this.#adapters.delete(digest)
+		this.#adapters.set(digest, members)
+		while (this.#adapters.size > this.#adapterLimit) {
+			const victim = Array.from(this.#adapters.keys()).find((key) => key !== this.#adapter)
+			if (victim === undefined) break
+			this.#adapters.delete(victim)
 		}
 	}
 
