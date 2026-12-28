@@ -646,16 +646,16 @@ describe('createSlotRecordingBackbone, observeAdaptCache, runBackboneMatrixCell,
 		expect(providerCell.subject).toStrictEqual({ mode: 'template', request: 'plain' })
 	})
 
-	it('declares all 14 sorted TLA-ts cases matching the fixtures directory', () => {
+	it('declares all 15 sorted TLA-ts cases matching the fixtures directory', () => {
 		const names = TLA_CASES.map((entry) => entry.name)
-		expect(names).toHaveLength(14)
+		expect(names).toHaveLength(15)
 		expect(names).toStrictEqual(
 			[...names].toSorted((left, right) => left.localeCompare(right, 'en')),
 		)
-		expect(new Set(names).size).toBe(14)
+		expect(new Set(names).size).toBe(15)
 		expect(
 			readdirSync(TLA_FIXTURES_DIRECTORY).filter((file) => file.endsWith('.tla.ts')),
-		).toHaveLength(14)
+		).toHaveLength(15)
 		for (const entry of TLA_CASES) {
 			expect(entry.subjects.length).toBeGreaterThan(0)
 			expect(entry.controls.length).toBeGreaterThan(0)

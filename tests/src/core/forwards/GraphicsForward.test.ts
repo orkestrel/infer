@@ -3335,4 +3335,111 @@ describe('GraphicsForward', () => {
 		expect(writes.map((entry) => entry.offset)).toStrictEqual([pairOffsets.down, pairOffsets.up])
 		await forward.destroy()
 	})
+
+	it('validates subgroup_invocation_id contiguity across valid sizes and downgrades on invalid layouts', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 32)
+		onTestFinished(() => options.executor.destroy())
+		const limits = {
+			maxBufferSize: 2 ** 32,
+			maxStorageBufferBindingSize: 2 ** 32,
+			maxStorageBuffersPerShaderStage: 10,
+			minStorageBufferOffsetAlignment: 256,
+			minUniformBufferOffsetAlignment: 256,
+			maxComputeWorkgroupsPerDimension: 65_535,
+			maxComputeInvocationsPerWorkgroup: 256,
+			maxComputeWorkgroupStorageSize: 32_768,
+		}
+		const spans: ReadonlyArray<readonly [name: string, span: number, expectSubgroups: boolean]> = [
+			['contiguous 8', 8, true],
+			['contiguous 16', 16, true],
+			['contiguous 32', 32, true],
+			['contiguous 64', 64, true],
+			['non-power-of-two 12', 12, false],
+			['zero span', 0, false],
+		]
+		const scrambled = Uint32Array.from({ length: 192 }, (_v, idx) => {
+			const slot = idx % 3
+			const lane = Math.floor(idx / 3) % 32
+			return slot === 0 ? lane : slot === 1 ? 32 : lane ^ 1
+		})
+		scrambled[0] = 1
+		scrambled[3] = 0
+		const badXor = Uint32Array.from({ length: 192 }, (_v, idx) => {
+			const slot = idx % 3
+			const lane = Math.floor(idx / 3) % 32
+			return slot === 0 ? lane : slot === 1 ? 32 : lane ^ 1
+		})
+		badXor[2] = 7
+		const cases: ReadonlyArray<
+			readonly [name: string, words: Uint32Array, expectSubgroups: boolean]
+		> = [
+			...spans.map(([name, span, expectSubgroups]): readonly [string, Uint32Array, boolean] => [
+				name,
+				Uint32Array.from({ length: 192 }, (_v, idx) => {
+					const slot = idx % 3
+					const lane = span > 0 ? Math.floor(idx / 3) % span : 0
+					return slot === 0 ? lane : slot === 1 ? span : lane ^ 1
+				}),
+				expectSubgroups,
+			]),
+			['scrambled lane', scrambled, false],
+			['bad xor partner', badXor, false],
+		]
+		for (const [, words, expectSubgroups] of cases) {
+			const counts = { created: 0, destroyed: 0 }
+			const mockDevice = Object.assign(
+				{
+					limits,
+					features: new Set<string>(['subgroups']),
+					lost: new Promise<never>(stageNothing),
+					queue: {
+						writeBuffer: stageNothing,
+						submit: stageNothing,
+						onSubmittedWorkDone: async () => undefined,
+					},
+					pushErrorScope: stageNothing,
+					destroy: stageNothing,
+				},
+				{
+					popErrorScope: async () => null,
+					createBuffer: (descriptor: { readonly size: number; readonly usage: number }) => {
+						counts.created += 1
+						return {
+							size: descriptor.size,
+							usage: descriptor.usage,
+							mapAsync: async () => undefined,
+							getMappedRange: () => words.buffer.slice(0),
+							unmap: stageNothing,
+							destroy: () => {
+								counts.destroyed += 1
+							},
+						}
+					},
+					createBindGroupLayout: () => ({}),
+					createBindGroup: () => ({}),
+					createPipelineLayout: () => ({}),
+					createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
+					createComputePipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
+					createCommandEncoder: () => ({
+						beginComputePass: () => ({
+							setPipeline: stageNothing,
+							setBindGroup: stageNothing,
+							dispatchWorkgroups: stageNothing,
+							end: stageNothing,
+						}),
+						copyBufferToBuffer: stageNothing,
+						finish: () => ({}),
+					}),
+				},
+			)
+			const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+				mockDevice,
+				{ context: { ...options.context, strict: false }, weights: options.weights },
+			])
+			await expect(forward.warmup()).resolves.toBeUndefined()
+			expect(forward.features.subgroups).toBe(expectSubgroups)
+			await forward.destroy()
+			expect(counts.destroyed).toBe(counts.created)
+		}
+	})
 })

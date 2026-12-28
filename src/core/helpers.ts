@@ -24104,11 +24104,13 @@ export function unpackPackedCache(
 		}
 	}
 	const result = [keys, values] as const
-	Object.defineProperty(owner, slot, {
-		value: { carrier, unpacked: result },
-		enumerable: false,
-		configurable: true,
-	})
+	if (Object.isExtensible(owner)) {
+		Object.defineProperty(owner, slot, {
+			value: { carrier, unpacked: result },
+			enumerable: false,
+			configurable: true,
+		})
+	}
 	return result
 }
 

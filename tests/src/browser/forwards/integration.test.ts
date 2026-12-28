@@ -65,6 +65,7 @@ import {
 	PortForward,
 	readCacheRow,
 	readDeviceLimits,
+	readPackedCache,
 	resolveSelectAdjustment,
 	ROUND_ROWS,
 	Sampler,
@@ -8123,5 +8124,92 @@ describe('PortForward', { timeout: 120_000 }, () => {
 		const refB = await refFwd.predict({ sequence: seqB, past: 0, check: stageNothing })
 		expect(compareVectors(batched.logits[0] ?? new Float32Array(), refA).maxDiff).toBeLessThan(1e-4)
 		expect(compareVectors(batched.logits[1] ?? new Float32Array(), refB).maxDiff).toBeLessThan(1e-4)
+	})
+
+	it('round-trips Q8_0 save/load across A->B->A adapter swaps over PortForward GraphicsForward with zero leaked buffers', async () => {
+		const base = buildQ8SlotTestBase('normal')
+		const limit = 24
+		const refOpts = await createBackboneOptions(base, limit)
+		const workerOpts = await createBackboneOptions(base, limit)
+		await Promise.all([refOpts.executor.destroy(), workerOpts.executor.destroy()])
+		const refOpen = await openPassDevice()
+		const refFwd = new GraphicsForward(refOpen.device, {
+			context: { ...refOpts.context, strict: false },
+			weights: refOpts.weights,
+			cache: 'Q8_0',
+			adapters: 2,
+		})
+		const adapterA = new Adapter({
+			digest: 'a'.repeat(64),
+			family: workerOpts.context.architecture.family,
+			alpha: 4,
+			pairs: [buildAdapterPair(workerOpts.context.architecture, 0, 'attn_q')],
+		})
+		const adapterB = new Adapter({
+			digest: 'b'.repeat(64),
+			family: workerOpts.context.architecture.family,
+			alpha: 4,
+			pairs: [buildAdapterPair(workerOpts.context.architecture, 0, 'attn_k')],
+		})
+		const tracked = new Set<GPUBuffer>()
+		const origCreate = refOpen.device.createBuffer.bind(refOpen.device)
+		const origDestroyMap = new Map<GPUBuffer, () => void>()
+		Object.defineProperty(refOpen.device, 'createBuffer', {
+			configurable: true,
+			value: (desc: GPUBufferDescriptor) => {
+				const buf = origCreate(desc)
+				tracked.add(buf)
+				const realDestroy = buf.destroy.bind(buf)
+				origDestroyMap.set(buf, realDestroy)
+				Object.defineProperty(buf, 'destroy', {
+					configurable: true,
+					value: () => {
+						tracked.delete(buf)
+						realDestroy()
+					},
+				})
+				return buf
+			},
+		})
+		const workerForward = await createWorkerForward({
+			...pickWorkerForwardOptions(workerOpts),
+			context: { ...workerOpts.context, strict: false },
+			cache: 'Q8_0',
+			adapters: 2,
+			bindings: 2,
+		})
+		onTestFinished(async () => {
+			await workerForward.destroy()
+			await refFwd.destroy()
+			refOpen.device.destroy()
+		})
+		await refFwd.warmup()
+		const prompt = [1, 2, 3, 4, 5, 6]
+		await refFwd.adapt({ adapter: adapterA })
+		await workerForward.adapt({ adapter: adapterA })
+		await refFwd.prefill({ sequence: prompt, past: 0, check: stageNothing })
+		await workerForward.prefill({ sequence: prompt, past: 0, check: stageNothing })
+		const saved = await workerForward.save({ rows: prompt.length })
+		const carrier = readPackedCache(saved)
+		expect(carrier?.format).toBe('Q8_0')
+
+		await workerForward.adapt({ adapter: adapterB })
+		await workerForward.prefill({ sequence: [7, 8], past: 0, check: stageNothing })
+		await workerForward.adapt({ adapter: adapterA })
+		await workerForward.load({ state: saved })
+
+		const refNext = await refFwd.predict({
+			sequence: [...prompt, 9],
+			past: prompt.length,
+			check: stageNothing,
+		})
+		const restoredNext = await workerForward.predict({
+			sequence: [...prompt, 9],
+			past: prompt.length,
+			check: stageNothing,
+		})
+		expect(compareVectors(restoredNext, refNext).maxDiff).toBeLessThan(1e-3)
+		await refFwd.destroy()
+		expect(tracked.size).toBe(0)
 	})
 })

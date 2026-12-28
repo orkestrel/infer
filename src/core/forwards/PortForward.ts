@@ -571,25 +571,26 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 	 *
 	 * @remarks
 	 * Drops both the named digests and any pooled compositions referencing an evicted member from
-	 * the local digest pool after the worker replies, keeping `PortForward` synchronized with
-	 * `ForwardWorker`. Resolves without work over a worker whose forward keeps no inactive adapter,
-	 * such as the kernel rung. The batch pages and delta slots the worker holds stay.
+	 * the local digest pool before sending the request to the worker, keeping `PortForward`
+	 * synchronized with `ForwardWorker` across overlapping `evict` and `adapt` calls. Resolves
+	 * without work over a worker whose forward keeps no inactive adapter, such as the kernel rung.
+	 * The batch pages and delta slots the worker holds stay.
 	 *
 	 * @param command - The digests of the adapters to drop
 	 */
 	async evict(command: EvictCommand): Promise<void> {
 		const evicted = new Set(command.digests)
+		for (const [digest, members] of Array.from(this.#adapters.entries())) {
+			if (evicted.has(digest) || members.some((member) => evicted.has(member))) {
+				this.#adapters.delete(digest)
+			}
+		}
 		await this.#send(
 			'evict',
 			{ digests: Array.from(command.digests) },
 			() => undefined,
 			isUndefined,
 		)
-		for (const [digest, members] of Array.from(this.#adapters.entries())) {
-			if (evicted.has(digest) || members.some((member) => evicted.has(member))) {
-				this.#adapters.delete(digest)
-			}
-		}
 	}
 
 	/**

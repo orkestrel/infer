@@ -1,4 +1,11 @@
-import type { BatchPage, DeltaState, RotaryPosition, SamplerOptions, SelectResult } from '@src/core'
+import type {
+	BatchPage,
+	DeltaState,
+	PackedCacheCarrier,
+	RotaryPosition,
+	SamplerOptions,
+	SelectResult,
+} from '@src/core'
 import { invokeUnchecked, requireValue } from '@orkestrel/test'
 import {
 	Adapter,
@@ -26,6 +33,7 @@ import {
 	resolveSelectAdjustment,
 	Sampler,
 	Section,
+	unpackPackedCache,
 } from '@src/core'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import {
@@ -1771,5 +1779,86 @@ describe('PortForward', () => {
 		expect(spy.adapt.calls.map(([input]) => input)[0]).toMatchObject({
 			adapter: { digest: sum.digest },
 		})
+	})
+
+	it('resends full adapter weights when an overlapping adapt follows an un-awaited evict', async () => {
+		const options = await createRoundOptions(BASE, 16)
+		onTestFinished(() => options.executor.destroy())
+		const { architecture, limit, strict } = options.context
+		const bytes = new Uint8Array(options.context.memory.buffer.slice(0, options.weights.length))
+		const module = requireValue(compileKernel(strict, false))
+		const context = { ...options.context, module }
+		const memberA = new Adapter({
+			digest: '3'.repeat(64),
+			family: architecture.family,
+			alpha: 4,
+			pairs: [buildAdapterPair(architecture, 0, 'attn_q')],
+		})
+		const memberB = new Adapter({
+			digest: '4'.repeat(64),
+			family: architecture.family,
+			alpha: 4,
+			pairs: [buildAdapterPair(architecture, 0, 'attn_k')],
+		})
+		const sum = requireValue(buildAdapterSum([memberA, memberB]), 'the composed AdapterSum')
+		const memberDigests = (sum.members ?? []).map((member) => member.digest)
+		const { port1, port2 } = new MessageChannel()
+		const worker = createForwardWorker({ port: port1 })
+		onTestFinished(() => worker.destroy())
+		onTestFinished(() => port2.close())
+		const ready = new Promise<unknown>((resolve) => {
+			port2.addEventListener('message', (event) => resolve(event.data), { once: true })
+		})
+		port2.start()
+		const adapterOptions = adapterToOptions(sum)
+		port2.postMessage(
+			{
+				context: { strict, architecture, limit },
+				weights: options.weights,
+				bytes,
+				runtime: 'kernel',
+				adapter: adapterOptions,
+				adapters: 2,
+			},
+			[bytes.buffer],
+		)
+		expect(await ready).toStrictEqual({ ready: true })
+		const spy = createRecordingPort(port2)
+		const forward = new PortForward({
+			port: spy.port,
+			context,
+			adapter: sum.digest,
+			members: memberDigests,
+			adapters: 2,
+		})
+		const evictCall = forward.evict({ digests: [memberA.digest] })
+		const adaptCall = forward.adapt({ adapter: sum })
+		await Promise.all([evictCall, adaptCall])
+		expect(spy.adapt.calls.map(([input]) => input)[0]).toMatchObject({
+			adapter: { digest: sum.digest },
+		})
+	})
+
+	it('unpacks a packed cache carrier attached to a frozen CacheState without throwing', () => {
+		const span = 32
+		const layers = 1
+		const rows = 2
+		const stride = computeCacheRowBytes(span, 'Q8_0')
+		const buffer = new ArrayBuffer(layers * 2 * rows * stride)
+		const frozen = Object.freeze({ rows, keys: [], values: [] })
+		const carrier: PackedCacheCarrier = {
+			layout: 'contiguous',
+			format: 'Q8_0',
+			rows,
+			layers,
+			span,
+			stride,
+			buffer,
+		}
+		const [keys, values] = unpackPackedCache(frozen, carrier)
+		expect(keys).toHaveLength(layers)
+		expect(values).toHaveLength(layers)
+		expect(keys[0]?.length).toBe(rows * span)
+		expect(values[0]?.length).toBe(rows * span)
 	})
 })

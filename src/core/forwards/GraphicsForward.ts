@@ -228,7 +228,13 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	readonly #cap: number | undefined
 	readonly #cacheFormat: CacheFormat
 	readonly #limits: DeviceLimits
-	readonly #features: ShaderFeatures
+	#features: ShaderFeatures
+	#subgroupProbe: Promise<void> | undefined
+	readonly #sessionConfig: {
+		readonly languages?: readonly string[] | ReadonlySet<string>
+		readonly uniform: { readonly size: number }
+	}
+	static readonly #subgroupCache = new WeakMap<GPUDevice, Promise<boolean>>()
 	readonly #reading: DeviceReading | undefined
 	readonly #stateLayout: PassStateLayout
 	#rotaryTable: Float64Array = new Float64Array(0)
@@ -244,7 +250,7 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 	readonly #rotary: PassRotary | undefined
 	readonly #upload: Promise<void>
 	readonly #pager: ExpertPagerInterface | undefined
-	readonly #session: WGSLSessionInterface
+	#session: WGSLSessionInterface
 	readonly #statements = new Map<
 		string,
 		Promise<WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>>
@@ -754,10 +760,13 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 				4,
 			),
 		)
-		this.#session = createWGSLSession(device, {
-			extensions: { f16: this.#features.f16, subgroups: this.#features.subgroups },
+		this.#sessionConfig = {
 			...(options.languages === undefined ? {} : { languages: options.languages }),
 			uniform: { size: initialUniformBytes },
+		}
+		this.#session = createWGSLSession(device, {
+			extensions: { f16: this.#features.f16, subgroups: this.#features.subgroups },
+			...this.#sessionConfig,
 		})
 		const overlays: Array<
 			readonly [name: string, buffer: GPUBuffer, size: number, writes: Iterable<PassWrite>]
@@ -875,6 +884,8 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 
 	// Prepares every planned program's statement once the commands before it settle.
 	async #warmup(): Promise<void> {
+		checkDestroyed(this.#destroyed, 'The forward')
+		await this.#ensureSubgroups()
 		checkDestroyed(this.#destroyed, 'The forward')
 		const { architecture, limit } = this.#context
 		const decodePlan = planPasses(this.#input(1, 0, architecture.layers))
@@ -7163,13 +7174,115 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}
 	}
 
+	// Validates a 64-lane subgroup readback: contiguous lanes `[0..span-1]` and XOR-1 partner match.
+	#isValidSubgroupLayout(words: Uint32Array): boolean {
+		if (words.length !== 192) return false
+		const span = words[1] ?? 0
+		if (span < 4 || span > 64 || (span & (span - 1)) !== 0) return false
+		for (let idx = 0; idx < 64; idx += 1) {
+			const lane = words[idx * 3] ?? -1
+			const width = words[idx * 3 + 1] ?? -1
+			const paired = words[idx * 3 + 2] ?? -1
+			const expected = idx % span
+			if (width !== span || lane !== expected || paired !== (expected ^ 1)) return false
+		}
+		return true
+	}
+
+	// Probes `subgroup_invocation_id` contiguity once per device, destroying both scratch buffers.
+	async #probeSubgroupLayout(): Promise<boolean> {
+		const device = this.#device
+		if (
+			typeof device.createShaderModule !== 'function' ||
+			typeof device.createComputePipelineAsync !== 'function' ||
+			typeof device.createBindGroup !== 'function' ||
+			typeof device.createCommandEncoder !== 'function' ||
+			typeof device.createBuffer !== 'function'
+		) {
+			return false
+		}
+		const byteLength = 64 * 3 * 4
+		const storage = device.createBuffer({
+			size: byteLength,
+			usage: WGSL_USAGE.storage | WGSL_USAGE.source,
+		})
+		const staging = device.createBuffer({
+			size: byteLength,
+			usage: WGSL_USAGE.destination | WGSL_USAGE.read,
+		})
+		try {
+			const module = device.createShaderModule({
+				code: /* wgsl */ `
+enable subgroups;
+@group(0) @binding(0) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(64)
+fn main(
+	@builtin(local_invocation_index) idx: u32,
+	@builtin(subgroup_invocation_id) lane: u32,
+	@builtin(subgroup_size) span: u32,
+) {
+	let paired = subgroupShuffleXor(lane, 1u);
+	out[idx * 3u + 0u] = lane;
+	out[idx * 3u + 1u] = span;
+	out[idx * 3u + 2u] = paired;
+}
+`,
+			})
+			const pipeline = await device.createComputePipelineAsync({
+				layout: 'auto',
+				compute: { module, entryPoint: 'main' },
+			})
+			const bind = device.createBindGroup({
+				layout: pipeline.getBindGroupLayout(0),
+				entries: [{ binding: 0, resource: { buffer: storage } }],
+			})
+			const encoder = device.createCommandEncoder()
+			const pass = encoder.beginComputePass()
+			pass.setPipeline(pipeline)
+			pass.setBindGroup(0, bind)
+			pass.dispatchWorkgroups(1)
+			pass.end()
+			encoder.copyBufferToBuffer(storage, 0, staging, 0, byteLength)
+			device.queue.submit([encoder.finish()])
+			await staging.mapAsync(WGSL_USAGE.read)
+			const copy = new Uint32Array(staging.getMappedRange().slice(0))
+			staging.unmap()
+			return this.#isValidSubgroupLayout(copy)
+		} catch {
+			return false
+		} finally {
+			storage.destroy()
+			staging.destroy()
+		}
+	}
+
+	// Runs the cached per-device subgroup probe before compiling shaders; downgrades cleanly on failure.
+	#ensureSubgroups(): Promise<void> {
+		if (!this.#features.subgroups) return Promise.resolve()
+		if (this.#subgroupProbe !== undefined) return this.#subgroupProbe
+		const cached = GraphicsForward.#subgroupCache.get(this.#device)
+		const check = cached ?? this.#probeSubgroupLayout()
+		if (cached === undefined) GraphicsForward.#subgroupCache.set(this.#device, check)
+		this.#subgroupProbe = check.then(async (valid) => {
+			if (valid || this.#destroyed) return
+			this.#features = Object.freeze({ ...this.#features, subgroups: false })
+			const previous = this.#session
+			this.#session = createWGSLSession(this.#device, {
+				extensions: { f16: this.#features.f16, subgroups: false },
+				...this.#sessionConfig,
+			})
+			await previous.destroy()
+		})
+		return this.#subgroupProbe
+	}
+
 	// Prepares a program's statement once per program name on the session, dropping a failed
 	// preparation so a later call retries it.
 	#prepareNamed(program: WGSLProgram): Promise<WGSLStatementInterface<WGSLSlotMap, WGSLFieldMap>> {
 		const known = this.#statements.get(program.name)
 		if (known !== undefined) return known
-		const prepared = this.#session
-			.prepare(program)
+		const prepared = this.#ensureSubgroups()
+			.then(() => this.#session.prepare(program))
 			.then((statement) => {
 				this.#resolvedStatements.set(program.name, statement)
 				return statement

@@ -2556,6 +2556,30 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		],
 	},
 	{
+		name: 'portForwardEvict',
+		subjects: ['src/core/forwards/PortForward.ts', 'src/core/forwards/ForwardWorker.ts'],
+		deadlock: false,
+		invariants: ['noSilentZeroPageRead', 'noStaleEvictHit', 'noStaleEpochCache'],
+		states: 5000,
+		controls: [
+			{
+				target: 'noSilentZeroPageRead',
+				from: 'state.b0SentBuf = !state.clientPage',
+				to: 'state.b0SentBuf = false',
+			},
+			{
+				target: 'noStaleEvictHit',
+				from: 'state.clientPoolA = false\n\tstate.evSeq = state.nextSeq',
+				to: 'state.evSeq = state.nextSeq',
+			},
+			{
+				target: 'noStaleEpochCache',
+				from: "if (state.b0Phase === 'done' && state.b0Epoch !== state.clientEpoch && !state.workerPage) {",
+				to: "if (state.b0Phase === 'done') {",
+			},
+		],
+	},
+	{
 		name: 'portForwardEviction',
 		subjects: ['src/core/forwards/PortForward.ts', 'src/core/forwards/ForwardWorker.ts'],
 		deadlock: false,
