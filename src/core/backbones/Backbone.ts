@@ -2082,7 +2082,7 @@ export class Backbone implements BackboneInterface {
 				? []
 				: Array.from({ length: Math.ceil(rows / BATCH_BLOCK) }, (_, page) =>
 						direct
-							? Backbone.#packContiguous(architecture, packed, page, rows)
+							? this.#packContiguous(architecture, packed, page, rows)
 							: this.#pack(state, page, rows, format),
 					)
 		const resting = state.delta === undefined ? undefined : encodeDeltaSnapshot(state.delta, delta)
@@ -2232,7 +2232,7 @@ export class Backbone implements BackboneInterface {
 			packed.stride === stride
 		const pages = direct
 			? Array.from({ length: Math.ceil(rows / BATCH_BLOCK) }, (_, page) =>
-					Backbone.#packContiguous(architecture, packed, page, rows),
+					this.#packContiguous(architecture, packed, page, rows),
 				)
 			: state.keys.length === 0
 				? []
@@ -2335,8 +2335,9 @@ export class Backbone implements BackboneInterface {
 		return { rows, keys, values, ...(delta === undefined ? {} : { delta }) }
 	}
 
-	// Copies one page of raw packed rows directly from a contiguous cache carrier.
-	static #packContiguous(
+	// Copies one page of raw packed rows directly from a contiguous cache carrier. An instance method:
+	// a static private one makes Node crash on a class this size when it loads from a compile cache.
+	#packContiguous(
 		architecture: Architecture,
 		packed: {
 			readonly format: CacheFormat

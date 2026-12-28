@@ -18,7 +18,7 @@ import { FORWARD_DRIVERS, readInstalledForward } from './setupServer.js'
 const DISTRIBUTION_SUITE = createDistributionSuite()
 
 describe('built entry under the module compile cache', () => {
-	// Proves `BatchScheduler` (a static private method fails a filled cache); only runs `SchemaMask` and `InferProvider` (71 and 72 private names, under the failing size (73 private names)); `GraphicsForward` needs a GPU, undriven.
+	// Proves `BatchScheduler` and `Backbone` (a static private method on either fails a filled cache); only runs `SchemaMask` and `InferProvider` (71 and 72 private names, under the failing size (73 private names)); `GraphicsForward` needs a GPU, undriven.
 	it('answers the same from a cold cache and from a filled one', { timeout: 120_000 }, () => {
 		const scratch = createScratch({ prefix: 'infer-compiled-' })
 		onTestFinished(() => scratch.destroy())
