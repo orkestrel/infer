@@ -39,7 +39,9 @@ import {
  * starts after the white space that follows it. A `<tool_call>` that arrives before any `</think>`
  * closes the reasoning. In the content, the text before a `<tool_call>` is content without its
  * trailing white space, the text up to `</tool_call>` is one call as `readToolCall` reads it with a
- * fresh id from `generateToolCallId`, and the white space after it is dropped. Each `read` holds back
+ * fresh id from `generateToolCallId`, and the white space after it is dropped. A `</think>` that
+ * arrives in the content as a special token id is dropped, and the text on each side of it stays;
+ * Ollama reads no token ids, and passes that tag as content. Each `read` holds back
  * trailing white space and a tail that could begin `</think>` or `<tool_call>`, as
  * `computeHeldSuffix` computes it, and a call until its closing tag. `stop` ends the reply as
  * Ollama ends it, with a last empty piece, so it settles nothing the reasoning still holds: a reply
@@ -248,6 +250,11 @@ export class Qwen35Parser implements ChatParserInterface {
 			this.#pending = ''
 			this.#collecting = true
 			this.#trimmingContent = false
+			return []
+		}
+		if (special && text === THINK_CLOSE) {
+			// The breaks around the tag stay, so the words on each side of it do not run together.
+			if (!this.#deltas.some((delta) => delta.channel === 'content')) this.#trimmingContent = true
 			return []
 		}
 		const raw = `${this.#pending}${text}`

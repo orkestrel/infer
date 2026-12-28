@@ -191,4 +191,35 @@ describe('Qwen35Parser', () => {
 		expect(unclosed.result.calls).toStrictEqual([])
 		expect(unclosed.result.content).toBe('<tool_call><function=get_weather></function></tool_call>')
 	})
+
+	it('drops a stray special closing tag from the content, and keeps the words and the breaks around it', () => {
+		const parser = new Qwen35Parser({ think: false })
+		parser.read('Open tasks: none.\n', { special: false })
+		expect(parser.read('</think>', { special: true })).toStrictEqual([])
+		parser.read('\n', { special: false })
+		parser.read('Two are late.', { special: false })
+		parser.stop()
+		expect(parser.result.content).toBe('Open tasks: none.\n\nTwo are late.')
+		expect(parser.result.thinking).toBe('')
+
+		const opening = new Qwen35Parser({ think: false })
+		opening.read('</think>', { special: true })
+		opening.read('\n\n', { special: false })
+		expect(opening.read('Two are late.', { special: false })).toStrictEqual([
+			{ channel: 'content', text: 'Two are late.' },
+		])
+
+		const twice = new Qwen35Parser({ think: true })
+		twice.read('Check.', { special: false })
+		twice.read('</think>', { special: true })
+		twice.read('</think>', { special: true })
+		twice.read('\nDone.', { special: false })
+		twice.stop()
+		expect(twice.result).toStrictEqual({ thinking: 'Check.', content: 'Done.', calls: [] })
+
+		const quoted = new Qwen35Parser({ think: false })
+		quoted.read('The </think> tag', { special: false })
+		quoted.stop()
+		expect(quoted.result.content).toBe('The </think> tag')
+	})
 })
