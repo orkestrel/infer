@@ -1,3 +1,4 @@
+import { CompactHead, createCompactHead } from '@orkestrel/reason'
 import { captureError } from '@orkestrel/test'
 import { Head, InferError } from '@src/core'
 import { describe, expect, it } from 'vitest'
@@ -131,5 +132,14 @@ describe('Head', () => {
 			expect(error).toBeInstanceOf(InferError)
 			expect(error).toMatchObject({ code: 'ARGUMENT' })
 		}
+	})
+
+	it('consumes CompactHead and createCompactHead from @orkestrel/reason cleanly', () => {
+		const matrix = Float64Array.of(-1, 0, 1, 0)
+		const created = createCompactHead({ labels: ['neg', 'pos'], width: 2, matrix })
+		const constructed = new CompactHead({ labels: ['neg', 'pos'], width: 2, matrix })
+		expect(Array.from(created.score([3, 0]))).toEqual([-3, 3])
+		expect(created.classify([3, 0])).toBe('pos')
+		expect(constructed.classify([-2, 0])).toBe('neg')
 	})
 })

@@ -96,6 +96,7 @@
 		"@orkestrel/indexeddb": "^0.0.28",
 		"@orkestrel/pdf": "^0.0.18",
 		"@orkestrel/pool": "^0.0.30",
+		"@orkestrel/reason": "^0.0.33",
 		"@orkestrel/server": "^0.0.39",
 		"@orkestrel/template": "^0.0.30",
 		"@orkestrel/timeout": "^0.0.26",
