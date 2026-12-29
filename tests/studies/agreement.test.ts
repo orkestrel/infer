@@ -598,7 +598,11 @@ describe('an agreement series over the protocol fixture and the tiny chat base',
 		scenarios: scenarios.map((scenario) => scenario.id),
 	}
 	const scratch = createScratch({ prefix: 'learn-study-agreement-' })
-	const runs: { series?: StudyGenerationSeries; refused?: StudyGenerationSeries } = {}
+	const runs: {
+		series?: StudyGenerationSeries
+		refused?: StudyGenerationSeries
+		backbone?: Awaited<ReturnType<typeof createBackbone>>
+	} = {}
 	const tables: { vocabulary?: ReadonlyMap<string, readonly number[]> } = {}
 
 	beforeAll(async () => {
@@ -608,6 +612,7 @@ describe('an agreement series over the protocol fixture and the tiny chat base',
 			strict: true,
 			limit: 2048,
 		})
+		runs.backbone = backbone
 		tables.vocabulary = buildStudyAgreementVocabulary(
 			backbone.tokenizer,
 			backbone.architecture.vocabulary,
@@ -648,11 +653,16 @@ describe('an agreement series over the protocol fixture and the tiny chat base',
 		} finally {
 			await fixture.destroy()
 			await placed.destroy()
-			await backbone.destroy()
 		}
 	}, 120_000)
 
-	afterAll(() => destroyScratch(scratch))
+	afterAll(async () => {
+		try {
+			await runs.backbone?.destroy()
+		} finally {
+			destroyScratch(scratch)
+		}
+	})
 
 	it('retains Ollama’s continuation, a CPU placement, and learn’s read on every trial', () => {
 		const { series } = runs
@@ -776,8 +786,8 @@ describe('an agreement series over the protocol fixture and the tiny chat base',
 	})
 
 	it('collects, outside Study, the reads the sessions retained, from the sealed result as a recording', async () => {
-		const { series } = runs
-		if (series === undefined) throw new Error('The series did not run')
+		const { series, backbone } = runs
+		if (series === undefined || backbone === undefined) throw new Error('The series did not run')
 		const recording = collectStudyAgreementRecording(
 			[{ manifest: series.result.manifest, evidence: series.evidence }],
 			buildStudyGenerationRubric([
@@ -794,29 +804,20 @@ describe('an agreement series over the protocol fixture and the tiny chat base',
 			[],
 		)
 		expect([...recording.prompts.keys()]).toEqual(scenarios.map((scenario) => scenario.id))
-		const backbone = await createBackbone(new MemorySource(buildTinyChatBase()), {
-			executor: createSerialExecutor(),
-			strict: true,
-			limit: 2048,
-		})
-		try {
-			const rows = await new StudyAgreementReader({ backbone, computeTopK }).collect(recording)
-			const retained = series.result.manifest.schedule
-				.filter((trial) => trial.arm === 'learn' && trial.scenario !== 'fixture-3')
-				.map((trial) => [
-					trial.scenario,
-					readStudyGenerationRow(series.evidence, trial, 'reading', 'learn'),
-				])
-			expect([...rows.readings]).toEqual(retained)
-			expect([...rows.harness]).toEqual(['fixture-3'])
-		} finally {
-			await backbone.destroy()
-		}
+		const rows = await new StudyAgreementReader({ backbone, computeTopK }).collect(recording)
+		const retained = series.result.manifest.schedule
+			.filter((trial) => trial.arm === 'learn' && trial.scenario !== 'fixture-3')
+			.map((trial) => [
+				trial.scenario,
+				readStudyGenerationRow(series.evidence, trial, 'reading', 'learn'),
+			])
+		expect([...rows.readings]).toEqual(retained)
+		expect([...rows.harness]).toEqual(['fixture-3'])
 	})
 
 	it('renders the sealed series as a replay that parses to rows equal to the recording’s, and reads a changed log-probability apart', async () => {
-		const { series } = runs
-		if (series === undefined) throw new Error('The series did not run')
+		const { series, backbone } = runs
+		if (series === undefined || backbone === undefined) throw new Error('The series did not run')
 		const replay = {
 			sources: [
 				{
@@ -849,19 +850,10 @@ describe('an agreement series over the protocol fixture and the tiny chat base',
 		if (parsed === undefined || changed === undefined)
 			throw new Error('A rendered replay did not parse')
 		expect(parsed.sources).toEqual(replay.sources)
-		const backbone = await createBackbone(new MemorySource(buildTinyChatBase()), {
-			executor: createSerialExecutor(),
-			strict: true,
-			limit: 2048,
-		})
-		try {
-			const reader = new StudyAgreementReader({ backbone, computeTopK })
-			const rows = await reader.collect(replay.recording)
-			expect(await reader.collect(parsed.recording)).toEqual(rows)
-			expect(await reader.collect(changed.recording)).not.toEqual(rows)
-		} finally {
-			await backbone.destroy()
-		}
+		const reader = new StudyAgreementReader({ backbone, computeTopK })
+		const rows = await reader.collect(replay.recording)
+		expect(await reader.collect(parsed.recording)).toEqual(rows)
+		expect(await reader.collect(changed.recording)).not.toEqual(rows)
 	})
 })
 

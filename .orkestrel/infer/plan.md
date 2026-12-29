@@ -25,7 +25,7 @@ Ordered post-restart execution sequence (every `PROMOTE` row in `## Deferrals` m
    - `@orkestrel/infer@0.0.32`: `computeStudySetDigest` dedup (`ENG-02`, `#15`), `4` conformance flags to `21/21` (`ENG-04`), `SchemaMask.#stepObject` probe and `compileSchemaGrammar` typed refusals (`ENG-05`), `BackboneOptions.prefixes` `slots > 1` guard and dead `buildPassAdapter` removal (`ENG-06`), plus one host-keyed `0.0.31.json` bottleneck snapshot (`ENG-07`).
    - `hearth`: re-measure `pair8k` `WS+VRAM <= 1,316.00 MiB` (`ENG-03`, cap to `4` hot slots with LRU eviction on miss and isolate post-swap `+38.19 MiB` jump), then run `journey` (`240` turns) and `soak` (`30` minutes) (`ENG-14`).
    - `@orkestrel/pdf`: failing-first real-PDF whitespace rival fixture (`ENG-08`).
-   - `@orkestrel/study`: cluster bootstrap CIs (`row.group`) and `beforeAll` backbone-load dedup (`ENG-09`).
+   - `@orkestrel/study`: cluster bootstrap CIs (`row.group`) and `beforeAll` backbone-load dedup (`ENG-09`, closed: `study@0.0.49` `04f5004b` + `tests/studies/agreement.test.ts` dedup).
    - `@orkestrel/interpret`: failing-first tests for `detail: 'line'` factor retention and `'Rule Two'` number-word parsing (`ENG-10`).
    - `@orkestrel/template`: `{{ 1e400 }}` non-finite parity test (`ENG-11`, `#28`).
    - `@orkestrel/database`: `HyperLogLog` decision probe against exact `Set` on lake distinct counts (`OFF-09`).
@@ -67,7 +67,6 @@ Ordered post-restart execution sequence (every `PROMOTE` row in `## Deferrals` m
 | `ENG-06` | `BackboneOptions.prefixes` `slots > 1` guard and dead `buildPassAdapter` removal | 2026-12-26 | Scheduled in Sequence 3 | 2026-12-28 | PROMOTE | Non-strict `slots > 1` snapshot mismatch documented; `helpers.ts:30059` dead |
 | `ENG-07` | Host-keyed `0.0.31.json` bottleneck snapshot (`max(5%, 2 * spread)`) | 2026-12-28 | Scheduled in Sequence 3 | 2026-12-28 | PROMOTE | Last snapshot stopped at `0.0.7.json`; backfill killed |
 | `ENG-08` | `W-RIVAL-WS` real-PDF whitespace rival fixture (`@orkestrel/pdf`) | 2026-12-12 | Scheduled in Sequence 3 | 2026-12-28 | PROMOTE | Reached `count=2`; third hold refused by `campaign.md` |
-| `ENG-09` | `D-STUDY-15` cluster bootstrap CIs (`row.group`) and `D97` `beforeAll` dedup | 2026-12-12 | Scheduled in Sequence 3 | 2026-12-28 | PROMOTE | Reached `count=2`; required by `row.group` fold rule |
 | `ENG-10` | `@orkestrel/interpret` `detail: 'line'` factor drop and `'Rule Two'` tests | 2026-12-28 | Scheduled in Sequence 3 | 2026-12-28 | PROMOTE | Surfaced in archived `neurosymbolic.md` § 9C; verify on `0.0.59` |
 | `ENG-11` | `infer #28` `@orkestrel/template` `isTemplateExpression` `{{ 1e400 }}` parity | 2026-12-07 | Scheduled in Sequence 3 | 2026-12-28 | PROMOTE | Live check `2026-12-28` confirmed `isFiniteNumber` still called |
 | `ENG-12` | `@orkestrel/agent` `## Recollections` `messages[1]` KV tail invalidation and `#carry` | 2026-12-27 | `@orkestrel/agent@0.0.70` opens a prefix-preserving tail slot | 2026-12-28 | HOLD (count=1) | `cortex` sorts recollections to stabilize until upstream release |
