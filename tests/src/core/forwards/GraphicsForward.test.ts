@@ -3442,4 +3442,81 @@ describe('GraphicsForward', () => {
 			expect(counts.destroyed).toBe(counts.created)
 		}
 	})
+
+	it('streams BF16-packed adapter matrices through ping-pong UPLOAD_CHUNK slabs without aliasing', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		await options.executor.destroy()
+		const dim = options.context.architecture.dimension
+		const rank = Math.ceil((UPLOAD_CHUNK * 0.75) / (4 * dim))
+		const down = new Float32Array(rank * dim)
+		const up = new Float32Array(dim * rank)
+		for (let i = 0; i < down.length; i += 1) {
+			const word = (0x3f80 + (i % 127)) << 16
+			down[i] = new Float32Array(new Uint32Array([word]).buffer)[0] ?? 0
+		}
+		for (let i = 0; i < up.length; i += 1) {
+			const word = (0x4000 + (i % 97)) << 16
+			up[i] = new Float32Array(new Uint32Array([word]).buffer)[0] ?? 0
+		}
+		const secondDown = new Float32Array(down.length)
+		for (let i = 0; i < secondDown.length; i += 1) {
+			const word = (0x4080 + (i % 53)) << 16
+			secondDown[i] = new Float32Array(new Uint32Array([word]).buffer)[0] ?? 0
+		}
+		const upK = up.subarray(0, 8 * rank)
+		const adapter = new Adapter({
+			digest: 'b'.repeat(64),
+			family: options.context.architecture.family,
+			alpha: 1,
+			pairs: [
+				{
+					name: 'blk.0.attn_q.weight',
+					layer: 0,
+					group: 'attention',
+					slot: 'query',
+					target: 'attn_q',
+					columns: dim,
+					rows: dim,
+					rank,
+					alpha: 1,
+					down,
+					up,
+				},
+				{
+					name: 'blk.0.attn_k.weight',
+					layer: 0,
+					group: 'attention',
+					slot: 'key',
+					target: 'attn_k',
+					columns: dim,
+					rows: 8,
+					rank,
+					alpha: 1,
+					down: secondDown,
+					up: upK,
+				},
+			],
+		})
+		const mock = createMockGraphicsDevice({
+			maxBufferSize: 2 ** 27,
+			maxStorageBufferBindingSize: 2 ** 27,
+		})
+		const uploads = recordUploads(mock)
+		const limits = readDeviceLimits(mock.limits)
+		const forward: GraphicsForward = Reflect.construct(GraphicsForward, [
+			uploads.device,
+			{ context: options.context, weights: options.weights },
+		])
+		onTestFinished(() => forward.destroy())
+		await forward.adapt({ adapter, scale: 1 })
+		const expected = buildPassAdapter(adapter, options.context.limit, limits)
+		expect(expected.byteLength).toBeGreaterThan(2 * UPLOAD_CHUNK)
+		const uploaded = requireValue(
+			mock.buffers.find((entry) => entry.size === expected.byteLength),
+			'the ping-pong adapter buffer',
+		)
+		expect(
+			matchesBits(new Float32Array(uploaded.bytes.buffer), new Float32Array(expected.buffer)),
+		).toBe(true)
+	})
 })

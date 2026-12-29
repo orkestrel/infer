@@ -796,6 +796,7 @@ describe('src core entry', () => {
 				'SchemaMask',
 				'SpanMask',
 				'AnswerMask',
+				'ProseMask',
 				'buildTokenPrefixTable',
 				'compileSchemaGrammar',
 				'computeCommonPrefixBytes',

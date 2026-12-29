@@ -225,19 +225,41 @@ export class Adapter implements AdapterInterface {
 						? entry.up.slice()
 						: entry.up
 			if (slab !== undefined && entry.fitUp) cursor += entry.up.length
-			held.push(
-				Object.freeze({
-					...entry.rest,
-					get down() {
-						return Adapter.#widen(first)
-					},
-					get up() {
-						return Adapter.#widen(second)
-					},
-				}),
-			)
+			const heldPair: AdapterPair = Object.freeze({
+				...entry.rest,
+				get down() {
+					return Adapter.#widen(first)
+				},
+				get up() {
+					return Adapter.#widen(second)
+				},
+			})
+			Adapter.#registerPacked(heldPair, first, second)
+			held.push(heldPair)
 		}
 		return held
+	}
+
+	// Records packed BF16/F32 backing views internally under a shared symbol so upload streams avoid
+	// allocating full widened copies while keeping public `.down`/`.up` getters non-aliasing.
+	static #registerPacked(
+		pair: AdapterPair,
+		down: Uint16Array | Float32Array,
+		up: Uint16Array | Float32Array,
+	): void {
+		const slot = Symbol.for('@orkestrel/infer:packedAdapterWords')
+		const existing: unknown = Reflect.get(Adapter, slot)
+		const store =
+			existing instanceof WeakMap
+				? existing
+				: new WeakMap<
+						AdapterPair,
+						readonly [Uint16Array | Float32Array, Uint16Array | Float32Array]
+					>()
+		if (!(existing instanceof WeakMap)) {
+			Reflect.set(Adapter, slot, store)
+		}
+		store.set(pair, [down, up])
 	}
 
 	// Returns true when every value's low 16 bits are zero (exact BF16).

@@ -103,6 +103,7 @@ import {
 	UPLOAD_CHUNK,
 	VOCABULARY_STRIP,
 } from '../constants.js'
+import { Adapter } from '../adapters/Adapter.js'
 import { InferError, isInferError } from '../errors.js'
 import {
 	adjustSelectLogits,
@@ -5809,25 +5810,103 @@ export class GraphicsForward implements SelectForwardInterface, BatchForwardInte
 		}
 	}
 
-	// Yields each pair's down and up matrices once at their planned deduplicated offsets.
+	// Yields each pair's down and up matrices once at their planned deduplicated offsets, widening
+	// packed BF16 views through a ping-pong pair of `UPLOAD_CHUNK` scratch slabs so `#transfer`'s
+	// buffered segment never aliases across flushes.
 	*#streamAdapterWrites(
 		adapter: AdapterInterface,
 		baseLayout: PassAdapterLayout,
 		downOffsets: ReadonlyMap<number, number>,
 		upOffsets: ReadonlyMap<number, number>,
 	): Generator<PassWrite> {
+		const rawStore: unknown = Reflect.get(
+			Adapter,
+			Symbol.for('@orkestrel/infer:packedAdapterWords'),
+		)
+		const store = rawStore instanceof WeakMap ? rawStore : undefined
+		const totalPacked = adapter.pairs.reduce((sum, pair) => {
+			const packed: unknown = store?.get(pair)
+			if (!isArray(packed)) return sum
+			const downRaw: unknown = packed[0]
+			const upRaw: unknown = packed[1]
+			return (
+				sum +
+				(downRaw instanceof Uint16Array ? downRaw.length : 0) +
+				(upRaw instanceof Uint16Array ? upRaw.length : 0)
+			)
+		}, 0)
+		const chunkWords = Math.min(UPLOAD_CHUNK / 4, totalPacked)
+		const scratch: [Uint32Array | undefined, Uint32Array | undefined] = [undefined, undefined]
+		const cursor = { slot: 0, used: 0, seg: 0 }
 		for (const [index, pair] of adapter.pairs.entries()) {
 			const offsets = baseLayout.pairs[index]
 			if (offsets === undefined) continue
-			const { down, up } = pair
-			yield {
-				offset: downOffsets.get(index) ?? offsets.down,
-				bytes: new Uint8Array(down.buffer, down.byteOffset, down.byteLength),
+			const packed: unknown = store?.get(pair)
+			const downRaw: unknown = isArray(packed) ? packed[0] : undefined
+			const upRaw: unknown = isArray(packed) ? packed[1] : undefined
+			const downSource: Uint16Array | Float32Array =
+				downRaw instanceof Uint16Array || downRaw instanceof Float32Array ? downRaw : pair.down
+			const upSource: Uint16Array | Float32Array =
+				upRaw instanceof Uint16Array || upRaw instanceof Float32Array ? upRaw : pair.up
+			yield* GraphicsForward.#emitMatrixWrites(
+				downSource,
+				downOffsets.get(index) ?? offsets.down,
+				chunkWords,
+				scratch,
+				cursor,
+			)
+			yield* GraphicsForward.#emitMatrixWrites(
+				upSource,
+				upOffsets.get(index) ?? offsets.up,
+				chunkWords,
+				scratch,
+				cursor,
+			)
+		}
+	}
+
+	// Emits `UPLOAD_CHUNK`-bounded writes for one BF16-packed or Float32 adapter matrix while keeping
+	// `cursor.seg` synchronized with `#transfer` so a scratch slot flips only after flush.
+	static *#emitMatrixWrites(
+		source: Uint16Array | Float32Array,
+		baseOffset: number,
+		chunkWords: number,
+		scratch: [Uint32Array | undefined, Uint32Array | undefined],
+		cursor: { slot: number; used: number; seg: number },
+	): Generator<PassWrite> {
+		if (source instanceof Float32Array) {
+			const raw = new Uint8Array(source.buffer, source.byteOffset, source.byteLength)
+			for (let at = 0; at < raw.byteLength; at += UPLOAD_CHUNK) {
+				const slice = raw.subarray(at, at + UPLOAD_CHUNK)
+				if (cursor.seg + slice.byteLength > UPLOAD_CHUNK) {
+					cursor.slot ^= 1
+					cursor.used = 0
+					cursor.seg = 0
+				}
+				cursor.seg += slice.byteLength
+				yield { offset: baseOffset + at, bytes: slice }
 			}
-			yield {
-				offset: upOffsets.get(index) ?? offsets.up,
-				bytes: new Uint8Array(up.buffer, up.byteOffset, up.byteLength),
+			return
+		}
+		for (let at = 0; at < source.length; at += chunkWords) {
+			const count = Math.min(chunkWords, source.length - at)
+			const byteLength = count * 4
+			if (cursor.seg + byteLength > UPLOAD_CHUNK) {
+				cursor.slot ^= 1
+				cursor.used = 0
+				cursor.seg = 0
 			}
+			const existing = scratch[cursor.slot]
+			const slab = existing ?? new Uint32Array(chunkWords)
+			if (existing === undefined) scratch[cursor.slot] = slab
+			const startWord = cursor.used / 4
+			for (let index = 0; index < count; index += 1) {
+				slab[startWord + index] = (source[at + index] ?? 0) << 16
+			}
+			const view = new Uint8Array(slab.buffer, cursor.used, byteLength)
+			cursor.used += byteLength
+			cursor.seg += byteLength
+			yield { offset: baseOffset + at * 4, bytes: view }
 		}
 	}
 

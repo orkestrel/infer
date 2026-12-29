@@ -7965,6 +7965,21 @@ export interface AnswerMaskOptions {
 }
 
 /**
+ * Configures a `ProseMask` over a tokenizer and the token ids it refuses until prose starts.
+ *
+ * @example
+ * ```ts
+ * const options: ProseMaskOptions = { tokenizer, refused: tokenizer.ends }
+ * ```
+ */
+export interface ProseMaskOptions {
+	/** Holds the tokenizer that decodes each drawn token. */
+	readonly tokenizer: TokenizerInterface
+	/** Holds the token ids refused until visible non-delimiter prose text is drawn. */
+	readonly refused: readonly number[]
+}
+
+/**
  * Gates an inner `MaskInterface` behind a multi-token opening delimiter sequence, supporting
  * optional free-phase token limits and repeated spans.
  *
