@@ -1983,4 +1983,50 @@ describe('SchemaMask vocabulary index WeakMap cache and multi-mask isolation', (
 			boolForced.reduce((state, id) => boolTupleMask.advance(state, id), boolTupleMask.clear()).key,
 		).toBe('done')
 	})
+
+	it('masks comma and admits only closing bracket once an array reaches maxItems', () => {
+		const alphabet = buildByteTable()
+		const endId = alphabet.length
+		const tokens = [...alphabet, '<|end|>']
+		const tokenizer = new Tokenizer({
+			tokens,
+			types: tokens.map((_, id) => (id < endId ? TOKEN_TYPES.normal : TOKEN_TYPES.control)),
+			merges: [],
+			patterns: [],
+			end: endId,
+			ends: [endId],
+		})
+		const schemas: readonly SchemaDocument[] = [
+			{
+				type: 'array',
+				items: { enum: ['a', 'b'] },
+				maxItems: 2,
+			},
+			{
+				type: 'array',
+				prefixItems: [{ const: 'a' }, { const: 'b' }],
+				items: false,
+				maxItems: 2,
+			},
+		]
+		for (const schema of schemas) {
+			const mask = createSchemaMask({
+				grammar: compileSchemaGrammar(schema),
+				tokenizer,
+				vocabulary: tokens.length,
+			})
+			const afterTwo = Array.from(UTF8_ENCODER.encode('["a","b"')).reduce(
+				(state, byte) => mask.advance(state, byte),
+				mask.clear(),
+			)
+			const logits = new Float32Array(tokens.length)
+			mask.mask(afterTwo, logits)
+			expect(logits[0x2c]).toBe(Number.NEGATIVE_INFINITY)
+			expect(logits[0x5d]).toBe(0)
+			const admittedVisible = Array.from(logits.keys()).filter(
+				(id) => logits[id] === 0 && id !== 0x09 && id !== 0x0a && id !== 0x0d && id !== 0x20,
+			)
+			expect(admittedVisible).toStrictEqual([0x5d])
+		}
+	})
 })

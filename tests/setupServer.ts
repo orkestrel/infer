@@ -47,6 +47,7 @@ import {
 	adapterToOptions,
 	Backbone,
 	BackbonePool,
+	buildByteTable,
 	computeCachePageBytes,
 	computeCacheRowBytes,
 	computeDeltaStateSizes,
@@ -65,7 +66,10 @@ import {
 	KernelForward,
 	MemorySource,
 	PortForward,
+	ProseMask,
 	Qwen35Parser,
+	TOKEN_TYPES,
+	Tokenizer,
 } from '@src/core'
 import {
 	createNodeThreadHost,
@@ -2692,3 +2696,110 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		],
 	},
 ])
+
+/** Lists all declared `ProseMask` states verified against `tests/fixtures/matrices/proseMask.md`. */
+export const PROSE_MASK_MATRIX_STATES: readonly MatrixValue[] = Object.freeze([
+	'owed',
+	'open',
+	'brace',
+	'tick1',
+	'tick2',
+])
+
+/** Lists all classified token pieces verified against `tests/fixtures/matrices/proseMask.md`. */
+export const PROSE_MASK_MATRIX_TOKENS: readonly MatrixValue[] = Object.freeze([
+	'end',
+	'ws',
+	'plain',
+	'delimOwed',
+	'braceOpen',
+	'helloBrace',
+	'jsonStart',
+	'fence',
+	'quote',
+	'spaceQuote',
+	'tick',
+	'doubleTick',
+])
+
+/** Lists prose grounding rules checked by `scanMatrixSpoken` over `proseMask.md`. */
+export const PROSE_MASK_MATRIX_SPOKEN: ReadonlyArray<
+	readonly [pattern: RegExp, fields: readonly string[]]
+> = Object.freeze([
+	[/\b(?:owed|open|brace|tick1|tick2)\s+state\b/i, ['from']],
+	[/\btokenClass\b/i, ['tokenClass']],
+])
+
+/** Reads `tests/fixtures/matrices/proseMask.md` through `@orkestrel/test/server`. */
+export function readProseMaskMatrix(): Matrix {
+	return readMatrix(join(WORKSPACE_ROOT, 'tests', 'fixtures', 'matrices'), 'proseMask')
+}
+
+/** Collects exhaustive live `ProseMask` matrix cases over all 5 states and 12 token classes. */
+export function collectProseMaskMatrixCases(): readonly MatrixCase[] {
+	const alphabet = buildByteTable()
+	const extras = ['{"', '```', 'Hello {', ' "', '``', '<|im_end|>']
+	const tokens = [...alphabet, ...extras]
+	const jsonStart = alphabet.length
+	const fence = jsonStart + 1
+	const helloBrace = jsonStart + 2
+	const spaceQuote = jsonStart + 3
+	const doubleTick = jsonStart + 4
+	const end = jsonStart + 5
+	const tokenizer = new Tokenizer({
+		tokens,
+		types: tokens.map((_, id) => (id < end ? TOKEN_TYPES.normal : TOKEN_TYPES.control)),
+		merges: [],
+		patterns: [],
+		end,
+		ends: [end],
+	})
+	const mask = new ProseMask({ tokenizer, refused: [end] })
+	const owed = mask.clear()
+	const open = mask.advance(owed, 0x41)
+	const brace = mask.advance(open, 0x7b)
+	const tick1 = mask.advance(open, 0x60)
+	const tick2 = mask.advance(tick1, 0x60)
+	const stateMap: Readonly<Record<string, ReturnType<ProseMask['clear']>>> = {
+		owed,
+		open,
+		brace,
+		tick1,
+		tick2,
+	}
+	const tokenMap: Readonly<Record<string, number>> = {
+		end,
+		ws: 0x20,
+		plain: 0x41,
+		delimOwed: 0x5b,
+		braceOpen: 0x7b,
+		helloBrace,
+		jsonStart,
+		fence,
+		quote: 0x22,
+		spaceQuote,
+		tick: 0x60,
+		doubleTick,
+	}
+	const cases: MatrixCase[] = []
+	for (const fromValue of PROSE_MASK_MATRIX_STATES) {
+		const from = String(fromValue)
+		const state = stateMap[from]
+		if (state === undefined) continue
+		const logits = new Float32Array(tokens.length)
+		mask.mask(state, logits)
+		const endStatus = logits[end] === Number.NEGATIVE_INFINITY ? 'refused' : 'allowed'
+		for (const tokenClassValue of PROSE_MASK_MATRIX_TOKENS) {
+			const tokenClass = String(tokenClassValue)
+			const tokenId = tokenMap[tokenClass]
+			if (tokenId === undefined) continue
+			const next = mask.advance(state, tokenId)
+			const tokenBlocked = logits[tokenId] === Number.NEGATIVE_INFINITY ? 'blocked' : 'allowed'
+			cases.push({
+				subject: { from, tokenClass },
+				observed: { to: next.key, tokenBlocked, endStatus },
+			})
+		}
+	}
+	return Object.freeze(cases)
+}

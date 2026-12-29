@@ -4,7 +4,23 @@ import { buildByteTable, isMaskInterface, ProseMask, TOKEN_TYPES, Tokenizer } fr
 import { describe, expect, it } from 'vitest'
 
 const ALPHABET = buildByteTable()
-const EXTRAS = ['{"', '```', '{"a":1}', 'Hello {', ' {"k":', ' "v"', '``', '<|im_end|>']
+const EXTRAS = [
+	'{"',
+	'```',
+	'{"a":1}',
+	'Hello {',
+	' {"k":',
+	' "v"',
+	'``',
+	'\n{"',
+	'\t```',
+	'**Outcome**:\n{"budget":',
+	'```text',
+	'{\n"',
+	'`` ',
+	'foo`',
+	'<|im_end|>',
+]
 const TOKENS = [...ALPHABET, ...EXTRAS]
 const JSON_OPEN = ALPHABET.length
 const FENCE = JSON_OPEN + 1
@@ -13,7 +29,14 @@ const HELLO_BRACE = JSON_OPEN + 3
 const SPACE_JSON = JSON_OPEN + 4
 const SPACE_QUOTE = JSON_OPEN + 5
 const DOUBLE_TICK = JSON_OPEN + 6
-const END = JSON_OPEN + 7
+const NL_JSON = JSON_OPEN + 7
+const TAB_FENCE = JSON_OPEN + 8
+const OUTCOME_JSON = JSON_OPEN + 9
+const FENCE_TEXT = JSON_OPEN + 10
+const BRACE_NL_QUOTE = JSON_OPEN + 11
+const DOUBLE_TICK_SPACE = JSON_OPEN + 12
+const SUBWORD_TICK = JSON_OPEN + 13
+const END = JSON_OPEN + 14
 const TOKENIZER = new Tokenizer({
 	tokens: TOKENS,
 	types: TOKENS.map((_, id) => (id < END ? TOKEN_TYPES.normal : TOKEN_TYPES.control)),
@@ -41,6 +64,12 @@ describe('ProseMask', () => {
 			JSON_FULL,
 			SPACE_JSON,
 			DOUBLE_TICK,
+			NL_JSON,
+			TAB_FENCE,
+			OUTCOME_JSON,
+			FENCE_TEXT,
+			BRACE_NL_QUOTE,
+			DOUBLE_TICK_SPACE,
 			END,
 		]
 		expect(
@@ -65,10 +94,20 @@ describe('ProseMask', () => {
 		expect(open).toStrictEqual({ key: 'open', accepted: true, free: false })
 		const openLogits = new Float32Array(TOKENS.length)
 		mask.mask(open, openLogits)
-		const expectedOpen = [JSON_OPEN, FENCE, JSON_FULL, SPACE_JSON]
+		const expectedOpen = [
+			JSON_OPEN,
+			FENCE,
+			JSON_FULL,
+			SPACE_JSON,
+			NL_JSON,
+			TAB_FENCE,
+			OUTCOME_JSON,
+			FENCE_TEXT,
+		]
 		expect(
 			Array.from(openLogits.keys()).filter((id) => openLogits[id] === Number.NEGATIVE_INFINITY),
 		).toStrictEqual(expectedOpen)
+		expect(openLogits[END]).toBe(0)
 		const openBits = mask.bitset(open, TOKENS.length) ?? new Uint32Array()
 		expect(
 			Array.from(TOKENS.keys()).filter(
@@ -85,10 +124,22 @@ describe('ProseMask', () => {
 		expect(mask.advance(brace, 0x20)).toBe(brace)
 		const braceLogits = new Float32Array(TOKENS.length)
 		mask.mask(brace, braceLogits)
-		const expectedBrace = [0x22, JSON_OPEN, FENCE, JSON_FULL, SPACE_JSON, SPACE_QUOTE]
+		const expectedBrace = [
+			0x22,
+			JSON_OPEN,
+			FENCE,
+			JSON_FULL,
+			SPACE_JSON,
+			SPACE_QUOTE,
+			NL_JSON,
+			TAB_FENCE,
+			OUTCOME_JSON,
+			FENCE_TEXT,
+		]
 		expect(
 			Array.from(braceLogits.keys()).filter((id) => braceLogits[id] === Number.NEGATIVE_INFINITY),
 		).toStrictEqual(expectedBrace)
+		expect(braceLogits[END]).toBe(0)
 		const braceBits = mask.bitset(brace, TOKENS.length) ?? new Uint32Array()
 		expect(
 			Array.from(TOKENS.keys()).filter(
@@ -107,14 +158,20 @@ describe('ProseMask', () => {
 		const tick1Logits = new Float32Array(TOKENS.length)
 		mask.mask(tick1, tick1Logits)
 		expect(tick1Logits[DOUBLE_TICK]).toBe(Number.NEGATIVE_INFINITY)
+		expect(tick1Logits[DOUBLE_TICK_SPACE]).toBe(Number.NEGATIVE_INFINITY)
 		expect(tick1Logits[0x60]).toBe(0)
+		expect(tick1Logits[END]).toBe(0)
 		const tick2 = mask.advance(tick1, 0x60)
 		expect(tick2).toStrictEqual({ key: 'tick2', accepted: true, free: false })
 		const tick2Logits = new Float32Array(TOKENS.length)
 		mask.mask(tick2, tick2Logits)
 		expect(tick2Logits[0x60]).toBe(Number.NEGATIVE_INFINITY)
 		expect(tick2Logits[DOUBLE_TICK]).toBe(Number.NEGATIVE_INFINITY)
+		expect(tick2Logits[DOUBLE_TICK_SPACE]).toBe(Number.NEGATIVE_INFINITY)
+		expect(tick2Logits[END]).toBe(0)
 		expect(mask.advance(open, DOUBLE_TICK)).toBe(tick2)
+		expect(mask.advance(open, SUBWORD_TICK)).toBe(tick1)
+		expect(mask.advance(mask.advance(open, SUBWORD_TICK), DOUBLE_TICK)).toBe(tick2)
 		expect(mask.advance(tick1, 0x41)).toBe(open)
 		expect(mask.advance(tick2, 0x41)).toBe(open)
 	})
