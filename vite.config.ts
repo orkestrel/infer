@@ -32,6 +32,7 @@ const optimizeDeps = {
 		'@orkestrel/indexeddb',
 		'@orkestrel/pdf',
 		'@orkestrel/pool',
+		'@orkestrel/reason',
 		'@orkestrel/server',
 		'@orkestrel/template',
 		'@orkestrel/timeout',
