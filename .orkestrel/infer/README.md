@@ -1,35 +1,58 @@
 # Campaign Index (`.orkestrel/infer/`)
 
-Track A (`60bd63db` through `0.0.7`) and Track B (`0.0.8`–`0.0.9` and `@orkestrel/train@0.0.8`) are closed and published across `@orkestrel/wgsl`, `@orkestrel/infer`, and `@orkestrel/train`. Open Track C promotion candidates and trigger-gated items live in [ROADMAP.md](../../ROADMAP.md), `@orkestrel/train` `ROADMAP.md`, and `.orkestrel/infer/plan.md` (which also carries all open `@orkestrel/wgsl` deferrals after `.orkestrel/wgsl/` retirement in `e133c6e`). Closed Steps 1–4 designs and probe diaries live in git at tag `v0.0.1` (`60bd63db`).
+Start here for the `@orkestrel/infer` flagship model, offload, `@orkestrel/cortex`, and `hearth` campaign. Historical plans, retrospectives, and probe dumps (`2026-12-02` to `2026-12-26`) live in git at tag `archive-wave4-2026-12-28` (and earlier Steps 1–4 at tag `v0.0.1`, `60bd63db`).
 
-## Identifier law
+## The Seven-Statement Mental Model
 
-- `D<n>`: process debrief findings reserved strictly for `.orkestrel/debrief.md`.
-- `#<n>`: package roadmap items in `ROADMAP.md` (`@orkestrel/infer` or `@orkestrel/train`).
-- `TB-<n>`: Track B design and tracking entries in `.orkestrel/infer/plan.md`.
-- `C<n>`: Track C promotion candidates in `.orkestrel/infer/plan.md`.
-- `W<n>`: `@orkestrel/wgsl` carried deferrals consolidated into `.orkestrel/infer/plan.md`.
+1. **Trunk.** One frozen base model (`refine2`, `1.06B`) handles fuzzy human input, compact structured plans, and plain-language answers.
+2. **Adapter.** Five small uniform `r=8` add-on weight files sit on `refine2`: `tabular`, `reason`, `claims`, `turn`, and `module`. One group of five is an adapter set (`set2`).
+3. **Contract.** Each adapter emits one closed JSON schema. `@orkestrel/cortex` checks it and runs deterministic Orkestrel packages to compute exact verdicts, math, and dual `.ts`/`.js` code drafts.
+4. **Host.** `hearth` runs the trunk and adapters inside one Chromium tab under a `1,316.00 MiB` tab+VRAM budget.
+5. **Offload.** Deterministic pure-TypeScript tools across layers `0`–`5` (`contract`, `codec`, `html`, `intake`, `csv`, `database`, `image`, `reason`, `memory`, `interpret`, `pdf`) carry every exact task outside the model.
+6. **Evidence.** Dev reads are capped at `20`, promotion requires a `4`-part paired McNemar gate, and sealed looks are reserved for the frozen shipped stack (`0` looks consumed).
+7. **Release and storage.** Sixty published packages release in layers `0`–`8` (`28/60` live and pushed as of `2026-12-28`). Artifacts sit in one mirrored tree across local storage and Google Drive.
 
-## Root campaign files
+## File Map and Read Order
 
-- [`tenets.md`](tenets.md) — non-negotiable engineering constraints, provenance rule, browser target, and campaign-folder rule.
-- [`plan.md`](plan.md) — post-Track-B baseline and Track C backlog record, open debrief carriers, decisions, stops, deferred triggers, permanent `KILL` ledger, practices, and state.
-- [`ledger.md`](ledger.md) — chronological campaign ledger (Steps 1–4 rows archived in git at tag `v0.0.1`).
+| Path | Role |
+| --- | --- |
+| [`plan.md`](plan.md) | Goal, exit bar, `## State`, `## Sequence`, decisions, `## Deferrals`, and `#kill-rented-gpu` anchor |
+| [`tenets.md`](tenets.md) | Standing engineering, browser-budget, merge, replay, naming, kill-bar, and operations laws |
+| [`designs/lineage.md`](designs/lineage.md) | Canonical digests, sealed-look ledger, mirrored storage tree, and `/v1` vs `/v2` wire boundary |
+| [`research/models.md`](research/models.md) | `refine2` scoreboard, forensic root causes, Hybrid `module-plan` probes, `set2` run sheet, and GGUF/DeltaNet invariants |
+| [`research/offload.md`](research/offload.md) | Deterministic offload placement DAG, verified probe metrics, and `StaticVectorizer` `"OSV1"` proof |
+| [`research/provenance.md`](research/provenance.md) | Allowed/banned teachers and datasets, air-gapped `bge-m3` decontam, exposure caps, and quarantines |
+| [`research/evaluation.md`](research/evaluation.md) | Seven extraction rules, McNemar gate, quantization admission limits, and `v3.1` holdout rules |
+| [`research/frontiers.md`](research/frontiers.md) | Frontier equations and `P1`–`P7` micro-probe table |
+| [`kills.md`](kills.md) | Closed permanent `KILL` ledger (`0` active hours) |
+| [`gaps.md`](gaps.md) | Sibling-library defects and extraction follow-ups with reopen triggers |
+| [`ledger.md`](ledger.md) | Active chronological unit log (`2026-12-26` forward) |
+| [`../release.md`](../release.md) | Live Option A layer-by-layer npm release wave (`28/60` pushed; paused after layer 2) |
+| [`../debrief.md`](../debrief.md) | Open `D<n>` process carriers |
 
-## Active research
+## Identifier Law
 
-- [`research/ssd-paging.md`](research/ssd-paging.md) — Steps 6 and 8 positioned-slice OPFS/NVMe pager, MoE cold-expert paging, and `4B–9B+` LISA spill physics.
-- [`research/clustering-moe.md`](research/clustering-moe.md) — MoE training and conditional `e-means` clustering (`>= 100,000` vectors).
-- [`research/editing.md`](research/editing.md) — checked self-correction loop and Track B direct rank-1 weight edits.
-- [`research/retraining.md`](research/retraining.md) — layer/head ablation, causal patching, and `diffWeights` error-prediction study.
-- [`research/subjective.md`](research/subjective.md) — outside-data provenance/dedup (`FinQA`), `@orkestrel/interpret` read-back, and subjective pairwise preference training.
-- [`research/outside.md`](research/outside.md) — external dataset intake policies and licensing checks.
-- [`research/math-physics-frontiers.md`](research/math-physics-frontiers.md) — frontier equations, fast-fail probe data, and GO/DEFER/KILL rulings.
-- [`research/bottlenecks.md`](research/bottlenecks.md) — non-hardware Quality and Performance Bottleneck Ledger (`metric` telemetry, settled cuts, regression alarms).
-- [`research/step8b2-moe-webgpu.md`](research/step8b2-moe-webgpu.md) — `granitemoe` WebGPU forward and backward kernel analysis (`Step 8b-2`).
-- [`research/qwen.md`](research/qwen.md) — `Qwen3.5` model family files, headers, and architecture notes.
-- [`research/template.md`](research/template.md) — `Qwen3.5` Jinja chat-template subset analysis.
-- [`research/compressed.md`](research/compressed.md) — compressed GGUF quantizer parity notes.
-- [`research/neurosymbolic.md`](research/neurosymbolic.md) — extraction stack, agent typed-exit study (§ 12A), micro-binder study (§ 12B), explicit-cue study (`v1`, § 13), four-step extraction blueprint (§ 14), and cue-stress study (`v2`, § 15).
-- [`research/probes/`](research/probes/) — archived scripts and JSON artifacts for `typedExit`, `microBinder`, `explicitCue`, and `cueStress`.
-- [`research/narrate.md`](research/narrate.md) — `@orkestrel/interpret` narration probe analysis.
+- `layer 0`–`layer 8`: fleet dependency layers only (written out, never colliding with probe IDs).
+- `D<n>`: process debrief carriers reserved for `../debrief.md`.
+- `#<n>`: permanent package roadmap items in `ROADMAP.md` (`infer` or `train`).
+- `OFF-<n>`: deterministic offload deferrals in `plan.md` `## Deferrals`.
+- `ENG-<n>`: engine, `cortex`, `hearth`, or sibling-library deferrals in `plan.md` `## Deferrals`.
+- `DATA-<n>`: data, holdout, `kiln`, or Foundry deferrals in `plan.md` `## Deferrals`.
+
+## Old-to-Canonical Crosswalk
+
+| Retired Nickname | Canonical Term |
+| --- | --- |
+| `1b`, `1b-master` | `flagship` |
+| `T0`, `T4K`, `T8K`, `T8K_cool` | `pretrain`, `context4k`, `context8k`, `cooldown` |
+| `R0.5_sft`, `R1`, `R2`, `R3` | `refine0`, `refine1`, `refine2`, `refine3` |
+| `R2.1` | `refine2` adapter `set2` (adapter-only run on frozen `refine2` trunk) |
+| `G6`, `r2-full-1b` | `refine1` adapters (retired), `refine2` adapter `set1` |
+| `reason-delegate-off`, `claim-set-off`, `turn-step-off`, `tabular-program-off`, `module-plan-off` | `reason`, `claims`, `turn`, `tabular`, `module` |
+| `strict-ts-off` | Killed regression adapter (replaced by `module` plus `AnswerMask` direct-TS fallback) |
+| `panel-d-240`, `process-480`, `stress-g1-g7`, `Panel A`, `Panel F` | `gate`, `process`, `stress`, `guard`, `journey` plus `soak` |
+| `Z1`–`Z5` | Zero-GPU `refine2` probes (`research/models.md`) |
+| `H-CORTEX` | Tightened `@orkestrel/cortex` tabular and module schemas |
+| `L1`–`L11` (in `hearth`) | `live` probe with named checks (`stream`, `tabular`, `budget`, `forget`, `math`, `apply`, `ground`, `prefix`, `delegate`, `injection`, `inspect`, plus `module`) |
+| `Tiny Giants`, `TG-01..TG-35`, `Wave A/B/N/S` | Offload (`OFF-01..OFF-35`, shipped by release layer) |
+| `M-500M` | `compact500m` (planned pruned/distilled sibling derived from `refine2`) |

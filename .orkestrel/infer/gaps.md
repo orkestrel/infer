@@ -1,0 +1,19 @@
+# Sibling-Library Gaps and Defects
+
+Cross-package defects, pending extractions, and private-app cleanups tracked with concrete owners and reopen triggers. Scheduled items appear in [`plan.md`](plan.md) `## Sequence` and `## Deferrals`.
+
+| Owner | Item | Detail and Next Action |
+| --- | --- | --- |
+| `@orkestrel/infer` | `pair8k` residency (`ENG-03`) | `WS+VRAM = 1,318.73 MiB` (`-2.73 MiB` over `1,316 MiB` cap with `5` packs) and `afterSwaps = 1,321.70 MiB` (`+38.19 MiB` private jump). Re-measure on `refine2/set2`; cap hot resident slots to `4` with LRU eviction on miss and isolate post-swap jump. |
+| `@orkestrel/infer` | `4` conformance flags (`ENG-04`) | `missingBaseRefused`, `wrongBaseRefused`, `clearEmptiesAndMatchesBase`, and `retiredWeightsFreed` report `false` (`17/21`). Land red-then-green in `0.0.32` (`wrongBaseRefused` gates `hearth` migration). |
+| `@orkestrel/infer` | `SchemaMask.#stepObject` & `compileSchemaGrammar` (`ENG-05`) | Probe multi-space indentation (`{\n  "header"...`); fail closed with typed error on unhandled keywords (`pattern`, `format`, `multipleOf`, `allOf`, `$ref`); verify `Qwen35Parser` post-`</think>` whitespace and `<tool_call>` guard. |
+| `@orkestrel/infer` | `BackboneOptions.prefixes` & `buildPassAdapter` (`ENG-06`) | Non-strict `slots > 1` parked-slot snapshot mismatch documented only; remove dead export `buildPassAdapter` (`helpers.ts:30059`) at next Checkpoint A. |
+| `@orkestrel/infer` | `#15` `computeStudySetDigest` (`ENG-02`) | `@orkestrel/study/server` already exports `computeStudySetDigest`. Remove local copy in `tests/setupStudy.ts`, import owner, and prove byte-equal `STUDY_*_SEALS`. |
+| `@orkestrel/infer` / `codec` / `contract` / `pdf` | `#13` `joinBytes`, `#14` `SHA256_PATTERN`, `#37` `ByteSourceInterface` | Wait on `@orkestrel/codec@0.0.23` and `@orkestrel/contract@0.0.35` after Option A closes; register `SURFACE_TRANSFERS` keeper one scaffold release ahead for `joinBytes`. |
+| `@orkestrel/pdf` | `W-RIVAL-WS` (`ENG-08`) | Real-PDF whitespace rival blindness (`HOLD count=2` -> promoted). Land one failing-first fixture on real PDF text; kill with reading if raw and normalized text match. |
+| `@orkestrel/study` | `D-STUDY-15` (`ENG-09`) | Cluster bootstrap CIs (`row.group`) plus `beforeAll` backbone-load dedup (`D97`). Schedule after layer `7` publishes. |
+| `@orkestrel/interpret` | `detail: 'line'` & `'Rule Two'` (`ENG-10`) | Verify against `0.0.59` after layer `5`: quantitative `detail: 'line'` dropping factor lines, and capitalized rule names (`'Rule Two'`) parsing as unexpected `2` under `strict: true`. |
+| `@orkestrel/template` | `#28` `isTemplateExpression` (`ENG-11`) | Still calls `isFiniteNumber` (`2026-12-28` check). Fix `{{ 1e400 }}` non-finite parity and track follow-ups (`Option C`, `interpolateMessage`, `mcp`, `brief`). |
+| `@orkestrel/agent` | `## Recollections` KV invalidation & `#carry` (`ENG-12`) | `## Recollections` injected at `messages[1]` invalidates KV cache tail; `#carry` price asymmetry in `Ledger.ts`. Move to prefix-preserving tail slot; keep `cortex` sort until then. |
+| `@orkestrel/train` | `D130` & `kiln` tails (`DATA-05`, `DATA-06`) | `studies/revision/browser.ts` monolithic `> 2 GiB` `fetch().arrayBuffer()` -> `createHTTPSource`; `ChunkedLoss` CLI chunk flag, `kiln` `G1`/`G2`/`G5`/`G6`, and data bugs `D1`–`D4`, `D7`. |
+| `@orkestrel/cortex` & `hearth` | Immediate pure-TS & filename cleanups (`ENG-01`) | Off-npm; rename `findNonOverlappingSpan -> findDisjointSpan`, `'missing_evidence'/'missing_solution' -> 'absent_evidence'/'absent_solution'`, drop `'code'` from `CortexAdapterKey`, `streaming` param, dotted JSON names in `studies/cortex/`, `live.test.ts` semantic checks, and migrate `HEARTH_DEFAULT_MANIFEST` from `refine1` (`ae35d9e0...`) to `refine2`/`set2`. |
