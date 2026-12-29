@@ -73,7 +73,6 @@ describe('src core entry', () => {
 				'buildRecurPass',
 				'buildPoolPass',
 				'computePassAdapterLayout',
-				'buildPassAdapter',
 				'buildLoraPasses',
 				'computePassTable',
 				'computeRotaryImage',

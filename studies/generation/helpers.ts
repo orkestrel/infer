@@ -1628,25 +1628,6 @@ export function renderStudySetFile(file: StudySetFile): string {
 }
 
 /**
- * Computes a set's digest: the SHA-256 of each file's path, a line feed, its own SHA-256, and a line feed, over the files in byte order of their paths.
- * @param files - Each file's slash-separated path from the workspace root and its bytes.
- * @returns The digest as lowercase hexadecimal.
- * @example computeStudySetDigest([{ path: 'a.json', bytes: '{}\n' }]).length // 64
- */
-export function computeStudySetDigest(
-	files: ReadonlyArray<{ readonly path: string; readonly bytes: string | Uint8Array }>,
-): string {
-	return files
-		.toSorted((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0))
-		.reduce(
-			(hash, file) =>
-				hash.update(`${file.path}\n${createHash('sha256').update(file.bytes).digest('hex')}\n`),
-			createHash('sha256'),
-		)
-		.digest('hex')
-}
-
-/**
  * Compares learn's reply with Ollama's raw greedy turn, position by position, an end draw included, to the first token that differs.
  * @remarks
  * Learn's sequence is its yielded tokens plus its end draw when it ended on one. Ollama's is its

@@ -1426,4 +1426,65 @@ describe('compileSchemaGrammar', () => {
 		expect(maskB.force(maskB.clear())).toStrictEqual(forcedA)
 		expect(byteCalls.count).toBe(bytesBeforeB)
 	})
+
+	it('refuses unsupported schema-level constraint keywords with ARGUMENT while keeping property names named after them', () => {
+		const keywords = [
+			'pattern',
+			'format',
+			'multipleOf',
+			'allOf',
+			'$ref',
+			'if',
+			'then',
+			'else',
+			'dependentRequired',
+			'propertyNames',
+			'minProperties',
+			'maxProperties',
+			'uniqueItems',
+			'contains',
+			'unevaluatedProperties',
+		] as const
+		for (const keyword of keywords) {
+			const error = captureError(() => compileSchemaGrammar({ type: 'string', [keyword]: true }))
+			expect(error).toMatchObject({ code: 'ARGUMENT', context: { keyword } })
+		}
+		const withPropertyNamedThen = compileSchemaGrammar({
+			type: 'object',
+			properties: { then: { type: 'string' } },
+			required: ['then'],
+			additionalProperties: false,
+		})
+		expect(withPropertyNamedThen.nodes[withPropertyNamedThen.root]?.form).toBe('object')
+	})
+
+	it('compiles prefixItems tuples and refuses empty prefixItems or minItems past items: false', () => {
+		const tuple = compileSchemaGrammar({
+			type: 'array',
+			items: { type: 'string' },
+			prefixItems: [{ type: 'string' }, { enum: ['round', 'ceil'] }, { type: 'string' }],
+			minItems: 3,
+			maxItems: 3,
+		})
+		const root = tuple.nodes[tuple.root]
+		expect(root).toMatchObject({
+			form: 'array',
+			min: 3,
+			max: 3,
+			prefix: [expect.any(Number), expect.any(Number), expect.any(Number)],
+		})
+		expect(
+			captureError(() => compileSchemaGrammar({ type: 'array', prefixItems: [] })),
+		).toMatchObject({ code: 'ARGUMENT' })
+		expect(
+			captureError(() =>
+				compileSchemaGrammar({
+					type: 'array',
+					prefixItems: [{ type: 'string' }],
+					items: false,
+					minItems: 2,
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
 })

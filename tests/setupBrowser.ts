@@ -1196,6 +1196,27 @@ export async function readPageJudge(
 }
 
 /**
+ * Measures one synchronous call's duration in milliseconds, doubling batch repetitions when the
+ * host clock quantizes a single call to `0` (for example Chromium's 5 µs isolated timer).
+ *
+ * @param run - Synchronous operation to time
+ * @param now - Optional monotonic millisecond clock function
+ * @returns Per-call duration in milliseconds
+ */
+export function measureCallMs(run: () => void, now?: () => number): number {
+	for (let shift = 0; shift <= 16; shift += 1) {
+		const calls = 2 ** shift
+		const begun = now === undefined ? performance.now() : now()
+		for (let step = 0; step < calls; step += 1) {
+			run()
+		}
+		const elapsed = (now === undefined ? performance.now() : now()) - begun
+		if (elapsed > 0) return elapsed / calls
+	}
+	return 0
+}
+
+/**
  * Times each block format's multiply at each token count: on the CPU, the WebAssembly kernel over
  * `createBlockContext`'s planted matrix on the serial executor; on the graphics device, the pass of
  * `buildMultiplyCase` for every format, `F32` and `BF16` included, read back once.
@@ -1217,11 +1238,11 @@ export async function readPageKernels(
 				const executor = createSerialExecutor()
 				await executor.start(context)
 				try {
-					const times = Array.from({ length: input.repeats }, () => {
-						const begun = performance.now()
-						executor.multiply(command)
-						return performance.now() - begun
-					})
+					const times = Array.from({ length: input.repeats }, () =>
+						measureCallMs(() => {
+							executor.multiply(command)
+						}),
+					)
 					rows.push({
 						side: 'cpu',
 						format: command.format,

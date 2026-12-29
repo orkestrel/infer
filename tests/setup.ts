@@ -139,7 +139,6 @@ import {
 	buildGGUF,
 	buildHeadGGUF,
 	buildLoraPasses,
-	buildPassAdapter,
 	computePassAdapterLayout,
 	CONTROL_SLOTS,
 	findMergePair,
@@ -13648,6 +13647,32 @@ export function buildPoolCase(limits: DeviceLimits): PassCase {
 		),
 		width,
 	}
+}
+
+/**
+ * Packs a LoRA adapter's `down` and `up` single-precision weight matrices behind its zeroed rank
+ * scratch region for test buffer layout checks.
+ *
+ * @param adapter - The LoRA adapter to pack
+ * @param limit - The backbone's state limit in rows
+ * @param limits - The device's limits whose `alignment` aligns every region
+ * @returns A fresh byte array matching `computePassAdapterLayout(...).length`
+ */
+export function buildPassAdapter(
+	adapter: AdapterInterface,
+	limit: number,
+	limits: DeviceLimits,
+): Uint8Array<ArrayBuffer> {
+	const layout = computePassAdapterLayout(adapter, limit, limits.alignment)
+	const bytes = new Uint8Array(layout.length)
+	for (const [index, pair] of adapter.pairs.entries()) {
+		const offsets = layout.pairs[index]
+		if (offsets === undefined) continue
+		const { down, up } = pair
+		bytes.set(new Uint8Array(down.buffer, down.byteOffset, down.byteLength), offsets.down)
+		bytes.set(new Uint8Array(up.buffer, up.byteOffset, up.byteLength), offsets.up)
+	}
+	return bytes
 }
 
 /**

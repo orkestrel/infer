@@ -6,7 +6,6 @@ import {
 	ADAPTER_BUDGET,
 	alignOffset,
 	buildAdapterSum,
-	buildPassAdapter,
 	computeCacheRowBytes,
 	computeChannels,
 	computeMemoryLayout,
@@ -28,6 +27,7 @@ import { describe, expect, it, onTestFinished } from 'vitest'
 import {
 	buildAdapterPair,
 	buildMoEBase,
+	buildPassAdapter,
 	buildQ8SlotTestBase,
 	buildSectionEntry,
 	buildTinyBase,

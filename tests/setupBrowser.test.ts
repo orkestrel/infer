@@ -30,6 +30,7 @@ import {
 	executePassCaseSteps,
 	FORWARD_CASES,
 	FORWARD_PREDICT_CASES,
+	measureCallMs,
 	openPassDevice,
 	readBrowserRoutingMatrix,
 	readCaseStatement,
@@ -455,5 +456,20 @@ describe('createAbortingSource and runBrowserRoutingMatrixCell', () => {
 		const cell = await runBrowserRoutingMatrixCell('clear', 'cold', new Uint8Array(128))
 		expect(cell.subject).toStrictEqual({ device: 'clear', cache: 'cold' })
 		expect(cell.observed['refusal']).toBe('clear')
+	})
+})
+
+describe('measureCallMs', () => {
+	it('batches calls when a single call falls below a quantized clock step', () => {
+		const state = { calls: 0 }
+		const elapsed = measureCallMs(
+			() => {
+				state.calls += 1
+			},
+			() => Math.floor(state.calls / 4) * 0.005,
+		)
+		expect(state.calls).toBeGreaterThanOrEqual(4)
+		expect(elapsed).toBeGreaterThan(0)
+		expect(Number.isFinite(elapsed)).toBe(true)
 	})
 })

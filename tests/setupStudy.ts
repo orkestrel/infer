@@ -47,6 +47,7 @@ import {
 	StudyResultStore,
 	collectStudyEvidence,
 	computeStudyFixtureDigest,
+	computeStudySetDigest,
 	encodeStudyJSON,
 	hashStudyBytes,
 	readStudyDeclaration,
@@ -77,7 +78,6 @@ import {
 	STUDY_AGREEMENT_STRATA,
 	StudyGenerationDriver,
 	computeStudyAgreementStratum,
-	computeStudySetDigest,
 	isStudyAgreementReading,
 	matchesStudyAgreementDecisive,
 	matchesStudyKeys,
@@ -273,7 +273,7 @@ export async function readStudySealedDigests(
 	return {
 		fixtures: computeStudyFixtureDigest(declaration.definition, declaration.fixtures),
 		rubric: hashStudyBytes(encodeStudyJSON(declaration.rubric)),
-		files: computeStudySetDigest(files),
+		files: computeStudySetDigest(toStudySetEntries(files)),
 	}
 }
 
@@ -1438,6 +1438,22 @@ export function buildStudyAgreementDraw(
 		}),
 		size: STUDY_AGREEMENT_SIZE,
 	}
+}
+
+/**
+ * Projects read set files to strict `{ path, bytes }` entries with exact `Uint8Array` views for
+ * `@orkestrel/study/server`'s `computeStudySetDigest`.
+ *
+ * @param files - Set files returned by `readStudySetFiles`
+ * @returns Entries carrying only `path` and `bytes`
+ */
+export function toStudySetEntries(
+	files: ReadonlyArray<{ readonly path: string; readonly bytes: Uint8Array }>,
+): ReadonlyArray<{ readonly path: string; readonly bytes: Uint8Array }> {
+	return files.map(({ path, bytes }) => ({
+		path,
+		bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+	}))
 }
 
 /**
@@ -2985,7 +3001,7 @@ export async function readStudyQwen35Set(name: string) {
 		digests: {
 			fixtures: computeStudyFixtureDigest(declaration.definition, declaration.fixtures),
 			rubric: hashStudyBytes(encodeStudyJSON(declaration.rubric)),
-			files: computeStudySetDigest(files),
+			files: computeStudySetDigest(toStudySetEntries(files)),
 		},
 	}
 }

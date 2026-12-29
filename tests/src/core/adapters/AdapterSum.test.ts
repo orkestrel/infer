@@ -4,13 +4,13 @@ import {
 	ADAPTER_RANK_LIMIT,
 	AdapterSum,
 	buildAdapterSum,
-	buildPassAdapter,
 	checkAdapterBinding,
 } from '@src/core'
 import { captureError, requireValue } from '@orkestrel/test'
 import { describe, expect, it } from 'vitest'
 import {
 	buildAdapterPair,
+	buildPassAdapter,
 	createRecordingAdapter,
 	PASS_LIMITS,
 	TINY_ARCHITECTURE,

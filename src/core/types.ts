@@ -7593,6 +7593,7 @@ export type SchemaNode =
 			readonly element: number
 			readonly min: number
 			readonly max?: number
+			readonly prefix?: readonly number[]
 	  }
 	| {
 			readonly form: 'object'

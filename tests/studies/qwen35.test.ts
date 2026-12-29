@@ -1,7 +1,11 @@
-import { computeStudyFixtureDigest, encodeStudyJSON, hashStudyBytes } from '@orkestrel/study/server'
+import {
+	computeStudyFixtureDigest,
+	computeStudySetDigest,
+	encodeStudyJSON,
+	hashStudyBytes,
+} from '@orkestrel/study/server'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { computeStudySetDigest } from '../../studies/generation/index.js'
 import {
 	StudyQwen35Adapter,
 	judgeStudyQwen35,
@@ -50,9 +54,9 @@ describe('the sealed qwen35 sets', () => {
 		expect(hashStudyBytes(encodeStudyJSON({ ...declaration.rubric, version: '2' }))).not.toBe(
 			digests.rubric,
 		)
-		expect(
-			computeStudySetDigest(files.map((file) => ({ ...file, bytes: `${file.path}\n` }))),
-		).not.toBe(digests.files)
+		expect(computeStudySetDigest(files.map(({ path }) => ({ path, bytes: `${path}\n` })))).not.toBe(
+			digests.files,
+		)
 	})
 
 	it.for(STUDY_QWEN35_SETS)(

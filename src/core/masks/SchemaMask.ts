@@ -1381,8 +1381,12 @@ export class SchemaMask implements SchemaMaskInterface {
 	): ReadonlyArray<readonly MaskFrame[]> {
 		const rawNode = frame.node === -1 ? undefined : this.#grammar.nodes[frame.node]
 		const item = rawNode !== undefined && rawNode.form === 'array' ? rawNode.element : -1
+		const prefix = rawNode !== undefined && rawNode.form === 'array' ? rawNode.prefix : undefined
 		const min = rawNode !== undefined && rawNode.form === 'array' ? rawNode.min : 0
 		const max = rawNode !== undefined && rawNode.form === 'array' ? rawNode.max : undefined
+		const slotItem =
+			prefix !== undefined && frame.count < prefix.length ? (prefix[frame.count] ?? -1) : item
+		const countCap = prefix === undefined ? min : Math.max(min, prefix.length)
 		if (frame.spaces < SCHEMA_SPACE_LIMIT && matchesJSONSpace(byte)) {
 			return [[...rest, { ...frame, spaces: frame.spaces + 1 }]]
 		}
@@ -1392,7 +1396,7 @@ export class SchemaMask implements SchemaMaskInterface {
 				results.push(rest)
 			}
 			if (max === undefined || frame.count < max) {
-				const nextCount = max === undefined ? Math.min(frame.count + 1, min) : frame.count + 1
+				const nextCount = max === undefined ? Math.min(frame.count + 1, countCap) : frame.count + 1
 				const parent: MaskFrame = {
 					phase: 'array',
 					node: frame.node,
@@ -1400,7 +1404,12 @@ export class SchemaMask implements SchemaMaskInterface {
 					count: nextCount,
 					spaces: 0,
 				}
-				for (const frames of this.#stepValue([...rest, parent], item, SCHEMA_SPACE_LIMIT, byte)) {
+				for (const frames of this.#stepValue(
+					[...rest, parent],
+					slotItem,
+					SCHEMA_SPACE_LIMIT,
+					byte,
+				)) {
 					results.push(frames)
 				}
 			}
@@ -1413,7 +1422,7 @@ export class SchemaMask implements SchemaMaskInterface {
 			}
 			return []
 		}
-		const nextCount = max === undefined ? Math.min(frame.count + 1, min) : frame.count + 1
+		const nextCount = max === undefined ? Math.min(frame.count + 1, countCap) : frame.count + 1
 		const parent: MaskFrame = {
 			phase: 'array',
 			node: frame.node,
@@ -1421,7 +1430,7 @@ export class SchemaMask implements SchemaMaskInterface {
 			count: nextCount,
 			spaces: 0,
 		}
-		return this.#stepValue([...rest, parent], item, SCHEMA_SPACE_LIMIT, byte)
+		return this.#stepValue([...rest, parent], slotItem, SCHEMA_SPACE_LIMIT, byte)
 	}
 
 	// Steps an object container frame across open, key, colon, value, comma, and close stages.
@@ -1635,14 +1644,13 @@ export class SchemaMask implements SchemaMaskInterface {
 			const [choices] = this.#findKeys(properties, required, parent.seen)
 			const index = properties.findIndex((entry) => entry.name === parsed)
 			if (index !== -1 && !choices.includes(index)) return []
+			if (parent.seen.includes(parsed)) return []
 			const prop = properties[index]
 			const active = prop !== undefined ? prop.node : additional === false ? -1 : additional
-			const tracked = prop !== undefined || required.includes(parsed)
-			// No declared key follows an undeclared one, so the last declared key counts as passed.
+			// No declared key follows an undeclared one, so the last declared key counts as passed;
+			// every admitted key joins `seen` so open-map objects refuse duplicates too.
 			const passed = prop === undefined ? properties.slice(-1).map((entry) => entry.name) : []
-			const seen = Array.from(
-				new Set([...parent.seen, ...(tracked ? [parsed] : []), ...passed]),
-			).toSorted()
+			const seen = Array.from(new Set([...parent.seen, parsed, ...passed])).toSorted()
 			return [
 				[
 					...ancestors,
@@ -1893,11 +1901,15 @@ export class SchemaMask implements SchemaMaskInterface {
 			case 'array': {
 				const rawNode = top.node === -1 ? undefined : this.#grammar.nodes[top.node]
 				const item = rawNode !== undefined && rawNode.form === 'array' ? rawNode.element : -1
+				const prefix =
+					rawNode !== undefined && rawNode.form === 'array' ? rawNode.prefix : undefined
 				const min = rawNode !== undefined && rawNode.form === 'array' ? rawNode.min : 0
 				const max = rawNode !== undefined && rawNode.form === 'array' ? rawNode.max : undefined
+				const slotItem =
+					prefix !== undefined && top.count < prefix.length ? (prefix[top.count] ?? -1) : item
 				if (top.stage === 'open') {
 					if (max !== undefined && top.count >= max) return Uint8Array.of(0x5d)
-					if (top.count < min) return this.#forcedForValueNode(item)
+					if (top.count < min) return this.#forcedForValueNode(slotItem)
 					return undefined
 				}
 				if (top.stage === 'after') {
@@ -1907,7 +1919,7 @@ export class SchemaMask implements SchemaMaskInterface {
 					if (max !== undefined && top.count >= max) return Uint8Array.of(0x5d)
 					return undefined
 				}
-				return max === undefined || top.count < max ? this.#forcedForValueNode(item) : undefined
+				return max === undefined || top.count < max ? this.#forcedForValueNode(slotItem) : undefined
 			}
 			case 'object': {
 				const rawNode = top.node === -1 ? undefined : this.#grammar.nodes[top.node]

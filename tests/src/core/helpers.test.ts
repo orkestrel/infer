@@ -522,7 +522,6 @@ import {
 	applyAdapterPair,
 	applyLayerAdapters,
 	buildLoraPasses,
-	buildPassAdapter,
 	checkAdapterBinding,
 	checkAdapterOptions,
 	chooseDevice,
@@ -16974,31 +16973,6 @@ describe('computePassAdapterLayout', () => {
 			],
 			length: scratch + down + up + wideDown + wideUp,
 		})
-		buildPassAdapter(adapter, 12, PASS_LIMITS)
-		expect(reads.count).toBe(4)
-	})
-})
-
-describe('buildPassAdapter', () => {
-	it('writes zeroed scratch followed by exact pair weights at each aligned byte offset', () => {
-		const pair = buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 19)
-		const adapter = new Adapter({
-			digest: 'b'.repeat(64),
-			family: 'llama',
-			alpha: 4,
-			pairs: [pair],
-		})
-		const layout = computePassAdapterLayout(adapter, 8, PASS_LIMITS.alignment)
-		const bytes = buildPassAdapter(adapter, 8, PASS_LIMITS)
-		expect(bytes.byteLength).toBe(layout.length)
-		const slot = requireValue(layout.pairs[0])
-		expect(bytes.subarray(0, slot.down).every((byte) => byte === 0)).toBe(true)
-		expect(Array.from(new Float32Array(bytes.buffer, slot.down, pair.down.length))).toStrictEqual(
-			Array.from(pair.down),
-		)
-		expect(Array.from(new Float32Array(bytes.buffer, slot.up, pair.up.length))).toStrictEqual(
-			Array.from(pair.up),
-		)
 	})
 })
 

@@ -13,10 +13,6 @@ Step 1 (items 4 and 7, `learn-step1-closed`), Step 2 (item 5, `learn-step2-close
   infer's `joinBytes` and `@orkestrel/browser`'s `concatBytes` with it.
 - **14.** Trigger: `@orkestrel/contract@0.0.35` published. Share one SHA-256 pattern with scaffold's
   `DIGEST_PATTERN`, and replace infer's `SHA256_PATTERN` with it.
-- **15.** Item 2's agreement read ran as a Study through `@orkestrel/study` (2026-11-21), keeping a
-  hand-built set digest. `@orkestrel/study/server` already exports `computeStudySetDigest(entries: readonly StudySetEntry[])`
-  (verified `2026-12-28`). Delete the local copy in `tests/setupStudy.ts`, import the owner, and confirm every
-  `STUDY_*_SEALS` digest matches byte for byte.
 - **18.** When a second package streams text from token bytes, or draws from logits, move infer's
   text assembly (`buildCompletion`, `computeStopHoldback`, and `isStop`) or its sampler out of infer,
   after `@orkestrel/codec`. A separate package for them is the user's call.

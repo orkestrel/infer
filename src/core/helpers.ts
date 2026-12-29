@@ -30385,38 +30385,6 @@ export function computePassAdapterLayout(
 }
 
 /**
- * Packs a LoRA adapter's `down` and `up` single-precision weight matrices behind its zeroed rank
- * scratch region for upload into device buffer 2.
- *
- * @param adapter - The LoRA adapter to pack
- * @param limit - The backbone's state limit in rows
- * @param limits - The device's limits whose `alignment` aligns every region
- * @returns A fresh byte array whose length equals `computePassAdapterLayout(...).length`
- *
- * @example
- * ```ts
- * const bytes = buildPassAdapter(adapter, 128, limits)
- * bytes.length === computePassAdapterLayout(adapter, 128, limits.alignment).length // true
- * ```
- */
-export function buildPassAdapter(
-	adapter: AdapterInterface,
-	limit: number,
-	limits: DeviceLimits,
-): Uint8Array<ArrayBuffer> {
-	const layout = computePassAdapterLayout(adapter, limit, limits.alignment)
-	const bytes = new Uint8Array(layout.length)
-	for (const [index, pair] of adapter.pairs.entries()) {
-		const offsets = layout.pairs[index]
-		if (offsets === undefined) continue
-		const { down, up } = pair
-		bytes.set(new Uint8Array(down.buffer, down.byteOffset, down.byteLength), offsets.down)
-		bytes.set(new Uint8Array(up.buffer, up.byteOffset, up.byteLength), offsets.up)
-	}
-	return bytes
-}
-
-/**
  * Builds the `lora` project and accumulate passes for every pair of `adapter` matching a decoder
  * layer and its projection slices.
  *

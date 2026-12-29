@@ -1786,4 +1786,201 @@ describe('SchemaMask vocabulary index WeakMap cache and multi-mask isolation', (
 		)
 		expect(mask.accepts(state)).toBe(true)
 	})
+
+	it('refuses duplicate keys in open-map objects including escaped spellings', () => {
+		const { tokenizer, vocabulary } = createSchemaTestTokenizer()
+		const schemas: readonly SchemaDocument[] = [
+			{ type: 'object', additionalProperties: { type: 'string' } },
+			{
+				type: 'object',
+				properties: { known: { type: 'string' } },
+				additionalProperties: { type: 'string' },
+			},
+		]
+		for (const schema of schemas) {
+			const mask = createSchemaMask({
+				grammar: compileSchemaGrammar(schema),
+				tokenizer,
+				vocabulary,
+				forced: false,
+			})
+			for (const [accepted, rejected] of [
+				['{"a":"1","b":"2"}', '{"a":"1","a":"2"}'],
+				['{"\\u0061":"1","b":"2"}', '{"\\u0061":"1","a":"2"}'],
+			] as const) {
+				const okState = Array.from(UTF8_ENCODER.encode(accepted)).reduce(
+					(current, byte) => mask.advance(current, byte),
+					mask.clear(),
+				)
+				expect(mask.accepts(okState)).toBe(true)
+				const badBytes = Array.from(UTF8_ENCODER.encode(rejected))
+				const badResult = badBytes.reduce<{
+					state: ReturnType<SchemaMask['clear']>
+					died: boolean
+				}>(
+					(acc, byte) => {
+						if (acc.died) return acc
+						const probe = attempt(() => mask.advance(acc.state, byte))
+						return probe.success
+							? { state: probe.value, died: false }
+							: { state: acc.state, died: true }
+					},
+					{ state: mask.clear(), died: false },
+				)
+				expect(badResult.died || !mask.accepts(badResult.state)).toBe(true)
+			}
+		}
+	})
+
+	it('enforces prefixItems tuple slots alongside trailing items and items: false', () => {
+		const { tokenizer, vocabulary } = createSchemaTestTokenizer()
+		const stepMask = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'array',
+				items: { type: 'string' },
+				prefixItems: [
+					{ type: 'string' },
+					{ enum: ['round', 'ceil', 'floor', 'abs'] },
+					{ type: 'string' },
+				],
+				minItems: 3,
+				maxItems: 3,
+			}),
+			tokenizer,
+			vocabulary,
+			forced: false,
+		})
+		const validTuple = Array.from(UTF8_ENCODER.encode('["s1","round","x"]')).reduce(
+			(current, byte) => stepMask.advance(current, byte),
+			stepMask.clear(),
+		)
+		expect(stepMask.accepts(validTuple)).toBe(true)
+		for (const bad of ['["s1","bad","x"]', '["s1","round"]', '["s1","round","x","extra"]']) {
+			const res = Array.from(UTF8_ENCODER.encode(bad)).reduce<{
+				state: ReturnType<SchemaMask['clear']>
+				died: boolean
+			}>(
+				(acc, byte) => {
+					if (acc.died) return acc
+					const probe = attempt(() => stepMask.advance(acc.state, byte))
+					return probe.success
+						? { state: probe.value, died: false }
+						: { state: acc.state, died: true }
+				},
+				{ state: stepMask.clear(), died: false },
+			)
+			expect(res.died || !stepMask.accepts(res.state)).toBe(true)
+		}
+		const tailMask = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'array',
+				prefixItems: [{ type: 'string' }],
+				items: { type: 'integer' },
+				minItems: 1,
+			}),
+			tokenizer,
+			vocabulary,
+			forced: false,
+		})
+		const validTail = Array.from(UTF8_ENCODER.encode('["k",1,2]')).reduce(
+			(current, byte) => tailMask.advance(current, byte),
+			tailMask.clear(),
+		)
+		expect(tailMask.accepts(validTail)).toBe(true)
+		const badTail = Array.from(UTF8_ENCODER.encode('["k","nope"]')).reduce<{
+			state: ReturnType<SchemaMask['clear']>
+			died: boolean
+		}>(
+			(acc, byte) => {
+				if (acc.died) return acc
+				const probe = attempt(() => tailMask.advance(acc.state, byte))
+				return probe.success
+					? { state: probe.value, died: false }
+					: { state: acc.state, died: true }
+			},
+			{ state: tailMask.clear(), died: false },
+		)
+		expect(badTail.died || !tailMask.accepts(badTail.state)).toBe(true)
+		const closedMask = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'array',
+				prefixItems: [{ type: 'boolean' }],
+				items: false,
+			}),
+			tokenizer,
+			vocabulary,
+			forced: false,
+		})
+		expect(
+			closedMask.accepts(
+				Array.from(UTF8_ENCODER.encode('[]')).reduce(
+					(current, byte) => closedMask.advance(current, byte),
+					closedMask.clear(),
+				),
+			),
+		).toBe(true)
+		const overflow = Array.from(UTF8_ENCODER.encode('[true,true]')).reduce<{
+			state: ReturnType<SchemaMask['clear']>
+			died: boolean
+		}>(
+			(acc, byte) => {
+				if (acc.died) return acc
+				const probe = attempt(() => closedMask.advance(acc.state, byte))
+				return probe.success
+					? { state: probe.value, died: false }
+					: { state: acc.state, died: true }
+			},
+			{ state: closedMask.clear(), died: false },
+		)
+		expect(overflow.died || !closedMask.accepts(overflow.state)).toBe(true)
+		const forcedMask = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'array',
+				prefixItems: [{ const: 'op' }, { type: 'integer' }],
+				items: { type: 'string' },
+				minItems: 2,
+				maxItems: 2,
+			}),
+			tokenizer,
+			vocabulary,
+			forced: true,
+		})
+		const openingForced = forcedMask.force(forcedMask.clear()) ?? []
+		expect(
+			Array.from(openingForced, (id) => new TextDecoder().decode(tokenizer.bytes(id))).join(''),
+		).toBe('["op"')
+		const afterOp = openingForced.reduce(
+			(state, id) => forcedMask.advance(state, id),
+			forcedMask.clear(),
+		)
+		// `createSchemaTestTokenizer` includes multi-byte `", "`, so `,` is not forced over it.
+		expect(forcedMask.force(afterOp)).toBeUndefined()
+		const afterSecond = Array.from(UTF8_ENCODER.encode(',1')).reduce(
+			(state, byte) => forcedMask.advance(state, byte),
+			afterOp,
+		)
+		// Integer `1` can still extend to multi-digit numbers, so `]` is not forced yet.
+		expect(forcedMask.force(afterSecond)).toBeUndefined()
+		const boolTupleMask = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'array',
+				prefixItems: [{ const: 'op' }, { const: true }],
+				items: { type: 'string' },
+				minItems: 2,
+				maxItems: 2,
+			}),
+			tokenizer,
+			vocabulary,
+			forced: true,
+		})
+		const boolForced = boolTupleMask.force(boolTupleMask.clear()) ?? []
+		expect(
+			Array.from(boolForced.slice(0, -1), (id) =>
+				new TextDecoder().decode(tokenizer.bytes(id)),
+			).join(''),
+		).toBe('["op",true]')
+		expect(
+			boolForced.reduce((state, id) => boolTupleMask.advance(state, id), boolTupleMask.clear()).key,
+		).toBe('done')
+	})
 })

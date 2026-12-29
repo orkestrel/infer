@@ -6,7 +6,7 @@ import type {
 	StudySetFile,
 } from '../../../studies/generation/index.js'
 import { isRecord, isString } from '@orkestrel/contract'
-import { hashStudyBytes } from '@orkestrel/study/server'
+import { computeStudySetDigest, hashStudyBytes } from '@orkestrel/study/server'
 import { readFile } from 'node:fs/promises'
 import { beforeAll, describe, expect, it } from 'vitest'
 import {
@@ -25,7 +25,6 @@ import {
 	buildStudyAgreementSupplement,
 	collectStudyAgreementPools,
 	computeStudyAgreementStratum,
-	computeStudySetDigest,
 	flipStudyAgreementBit,
 	judgeStudyAgreementStratum,
 	parseStudyAgreementReplay,
@@ -43,6 +42,7 @@ import {
 	readStudyGuideFixture,
 	readStudyProfile,
 	readStudySetFiles,
+	toStudySetEntries,
 } from '../../setupStudy.js'
 
 // These proofs read the pinned SmolLM2-135M-Instruct checkpoint under tmp/ref, which
@@ -75,7 +75,7 @@ describe('item 2’s sealed set, drawn again by the promoted builders', () => {
 		expect(set).toHaveLength(194)
 		const committed = await readStudySetFiles(set.map((file) => file.path))
 		expect(set.map((file) => file.value)).toEqual(committed.map((file) => file.value))
-		expect(computeStudySetDigest(committed)).toBe(STUDY_AGREEMENT_SEALS.main)
+		expect(computeStudySetDigest(toStudySetEntries(committed))).toBe(STUDY_AGREEMENT_SEALS.main)
 	})
 
 	it('draws another set from a moved seed, which the committed files refuse', async () => {
@@ -109,7 +109,9 @@ describe('item 2’s sealed set, drawn again by the promoted builders', () => {
 		const committed = await readStudySetFiles(files.map((file) => file.path))
 		expect(files.map((file) => file.value)).toEqual(committed.map((file) => file.value))
 		expect(
-			computeStudySetDigest(committed.filter((file) => !file.path.endsWith('study.json'))),
+			computeStudySetDigest(
+				toStudySetEntries(committed.filter((file) => !file.path.endsWith('study.json'))),
+			),
 		).toBe(STUDY_AGREEMENT_SEALS['supplement-prose'])
 	})
 
@@ -140,7 +142,9 @@ describe('item 2’s sealed set, drawn again by the promoted builders', () => {
 			const committed = await readStudySetFiles(files.map((file) => file.path))
 			expect(files.map((file) => file.value)).toEqual(committed.map((file) => file.value))
 			expect(
-				computeStudySetDigest(committed.filter((file) => !file.path.endsWith('study.json'))),
+				computeStudySetDigest(
+					toStudySetEntries(committed.filter((file) => !file.path.endsWith('study.json'))),
+				),
 			).toBe(STUDY_AGREEMENT_SEALS[name])
 		}
 	})

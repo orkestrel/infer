@@ -2,6 +2,7 @@ import type { StudyRubric } from '@orkestrel/study'
 import { seededRandom } from '@orkestrel/contract'
 import {
 	computeStudyFixtureDigest,
+	computeStudySetDigest,
 	encodeStudyJSON,
 	hashStudyBytes,
 	readStudyDeclaration,
@@ -16,7 +17,6 @@ import {
 	STUDY_QWEN_UNICODE,
 	STUDY_SEALED_QUESTIONS,
 	STUDY_SEALED_UNICODE,
-	computeStudySetDigest,
 	isStudyAgreementAssertion,
 	isStudyAgreementInput,
 	readStudyGenerationSettings,
@@ -37,6 +37,7 @@ import {
 	readStudyPrompts,
 	readStudySealedDigests,
 	readStudySetFiles,
+	toStudySetEntries,
 } from '../setupStudy.js'
 
 describe('the sealed Qwen3.5 set', () => {
@@ -72,7 +73,9 @@ describe('the sealed Qwen3.5 set', () => {
 		const [first, ...rest] = files
 		if (first === undefined) throw new Error('The set holds no file')
 		expect(
-			computeStudySetDigest([{ ...first, bytes: Buffer.from([...first.bytes, 10]) }, ...rest]),
+			computeStudySetDigest(
+				toStudySetEntries([{ ...first, bytes: new Uint8Array([...first.bytes, 10]) }, ...rest]),
+			),
 		).not.toBe(STUDY_QWEN_SEALS.files)
 	})
 

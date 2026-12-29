@@ -1,6 +1,7 @@
 import type { StudyRubric } from '@orkestrel/study'
 import {
 	computeStudyFixtureDigest,
+	computeStudySetDigest,
 	hashStudyBytes,
 	encodeStudyJSON,
 	readStudyDeclaration,
@@ -12,7 +13,6 @@ import {
 	STUDY_AGREEMENT_UNICODE,
 	STUDY_SEALED_QUESTIONS,
 	STUDY_SEALED_UNICODE,
-	computeStudySetDigest,
 	isStudyAgreementAssertion,
 	readStudyGenerationSettings,
 	scanStudyGenerationDeclaration,
@@ -28,6 +28,7 @@ import {
 	readStudyPrompts,
 	readStudySealedDigests,
 	readStudySetFiles,
+	toStudySetEntries,
 } from '../setupStudy.js'
 
 describe('the fresh sealed set', () => {
@@ -64,7 +65,9 @@ describe('the fresh sealed set', () => {
 		const [first, ...rest] = files
 		if (first === undefined) throw new Error('The set holds no file')
 		expect(
-			computeStudySetDigest([{ ...first, bytes: Buffer.from([...first.bytes, 10]) }, ...rest]),
+			computeStudySetDigest(
+				toStudySetEntries([{ ...first, bytes: new Uint8Array([...first.bytes, 10]) }, ...rest]),
+			),
 		).not.toBe(STUDY_SEALED_SEALS.files)
 	})
 
