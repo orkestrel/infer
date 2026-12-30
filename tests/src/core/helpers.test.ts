@@ -23092,17 +23092,12 @@ describe('checkDiffuserOptions', () => {
 			64,
 			true,
 		)
-		expect(tokenizerOptions).toBeDefined()
-		const tokenizer = new CLIPTokenizer(
-			tokenizerOptions ?? {
-				tokens: CLIP_FIXTURE_TOKENS,
-				merges: CLIP_FIXTURE_MERGES,
-				begin: 0,
-				end: 1,
-				pad: 1,
-				length: 8,
-			},
-		)
+		const requiredTokenizerOptions = requireValue(tokenizerOptions, 'diffuser tokenizer options')
+		expect(requiredTokenizerOptions).toMatchObject({
+			tokens: CLIP_FIXTURE_TOKENS,
+			merges: CLIP_FIXTURE_MERGES,
+		})
+		const tokenizer = new CLIPTokenizer(requiredTokenizerOptions)
 		expect(() => checkDiffuserOptions({ context, weights, tokenizer, digest })).not.toThrow()
 		expect(
 			captureError(() => Reflect.apply(checkDiffuserOptions, undefined, [null])),

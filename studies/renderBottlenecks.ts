@@ -1,7 +1,7 @@
-// Renders every `studies/bottlenecks/*.json` snapshot into the table between the
-// `<!-- bottlenecks:begin -->` and `<!-- bottlenecks:end -->` markers of
-// `.orkestrel/infer/research/bottlenecks.md`. The output depends on the snapshots alone.
-// Usage: node studies/renderBottlenecks.ts
+// Renders every `studies/bottlenecks/*.json` snapshot into the markdown region delimited by
+// `<!-- bottlenecks:begin -->` and `<!-- bottlenecks:end -->`. When `--out <path>` is passed,
+// updates that marker region in place; otherwise writes the rendered region to stdout.
+// Usage: node studies/renderBottlenecks.ts [--out <path>]
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -11,9 +11,6 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
 /** Holds the directory of the release snapshots. */
 const SNAPSHOTS = join(ROOT, 'studies', 'bottlenecks')
-
-/** Holds the ledger the table renders into. */
-const LEDGER = join(ROOT, '.orkestrel', 'infer', 'research', 'bottlenecks.md')
 
 /** Holds the line that opens the rendered region. */
 const BEGIN = '<!-- bottlenecks:begin -->'
@@ -188,20 +185,53 @@ function renderRegion(snapshots: readonly Snapshot[]): string {
 	)
 }
 
-const snapshots = readdirSync(SNAPSHOTS)
-	.filter((name) => name.endsWith('.json'))
-	.toSorted()
-	.map((name) => parseSnapshot(readFileSync(join(SNAPSHOTS, name), 'utf8')))
-	.toSorted(compareVersions)
-if (snapshots.length === 0) throw new Error(`No snapshot sits in ${SNAPSHOTS}.`)
-const ledger = readFileSync(LEDGER, 'utf8')
-const begin = ledger.indexOf(BEGIN)
-const end = ledger.indexOf(END)
-if (begin === -1 || end === -1 || end < begin) {
-	throw new Error(`The ledger lacks the ${BEGIN} and ${END} markers in order.`)
+/** Parses optional `--out <path>` or `--out=<path>` CLI arguments. */
+export function resolveOutputPath(args: readonly string[]): string | undefined {
+	if (args.length === 0) return undefined
+	const first = args[0]
+	if (first === '--out') {
+		if (args.length !== 2 || args[1] === undefined || args[1] === '') {
+			throw new Error('The --out option requires one output path.')
+		}
+		return args[1]
+	}
+	if (first !== undefined && first.startsWith('--out=') && args.length === 1) {
+		const value = first.slice('--out='.length)
+		if (value === '') throw new Error('The --out option requires one output path.')
+		return value
+	}
+	throw new Error(`Unsupported argument: ${args.join(' ')}.`)
 }
-writeFileSync(
-	LEDGER,
-	`${ledger.slice(0, begin)}${renderRegion(snapshots)}${ledger.slice(end + END.length)}`,
-)
-console.log(`Rendered ${snapshots.length} snapshot(s) into ${LEDGER}.`)
+
+/** Reads and renders all bottleneck snapshots inside `snapshotsDirectory`. */
+export function renderBottlenecks(snapshotsDirectory: string = SNAPSHOTS): string {
+	const snapshots = readdirSync(snapshotsDirectory)
+		.filter((name) => name.endsWith('.json'))
+		.toSorted()
+		.map((name) => parseSnapshot(readFileSync(join(snapshotsDirectory, name), 'utf8')))
+		.toSorted(compareVersions)
+	if (snapshots.length === 0) throw new Error(`No snapshot sits in ${snapshotsDirectory}.`)
+	return renderRegion(snapshots)
+}
+
+/** Replaces the marker-delimited bottleneck region inside `ledger`. */
+export function replaceBottleneckRegion(ledger: string, region: string): string {
+	const begin = ledger.indexOf(BEGIN)
+	const end = ledger.indexOf(END)
+	if (begin === -1 || end === -1 || end < begin) {
+		throw new Error(`The ledger lacks the ${BEGIN} and ${END} markers in order.`)
+	}
+	return `${ledger.slice(0, begin)}${region}${ledger.slice(end + END.length)}`
+}
+
+if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+	const outPath = resolveOutputPath(process.argv.slice(2))
+	const region = renderBottlenecks(SNAPSHOTS)
+	if (outPath === undefined) {
+		process.stdout.write(`${region}\n`)
+	} else {
+		const updated = replaceBottleneckRegion(readFileSync(outPath, 'utf8'), region)
+		writeFileSync(outPath, updated)
+		process.stdout.write(`Rendered snapshots into ${outPath}.\n`)
+	}
+}

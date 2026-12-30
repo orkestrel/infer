@@ -21,6 +21,11 @@ import {
 } from '@src/core'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
+	renderBottlenecks,
+	replaceBottleneckRegion,
+	resolveOutputPath,
+} from '../studies/renderBottlenecks.js'
+import {
 	buildAdapterPair,
 	buildTinyBase,
 	buildTinyChatBase,
@@ -644,6 +649,25 @@ describe('createSlotRecordingBackbone, observeAdaptCache, runBackboneMatrixCell,
 			'',
 		)
 		expect(providerCell.subject).toStrictEqual({ mode: 'template', request: 'plain' })
+	})
+
+	it('renders bottleneck snapshots and updates only the marked ledger region', () => {
+		const region = renderBottlenecks()
+		expect(region).toContain('<!-- bottlenecks:begin -->')
+		expect(region).toContain('<!-- bottlenecks:end -->')
+		expect(region).toContain('0.0.32 median (spread)')
+		expect(region).toContain('`calibration.first`')
+		expect(resolveOutputPath([])).toBeUndefined()
+		expect(resolveOutputPath(['--out', 'out.md'])).toBe('out.md')
+		expect(resolveOutputPath(['--out=out.md'])).toBe('out.md')
+		expect(() => resolveOutputPath(['--out'])).toThrow(/--out/)
+		expect(() => resolveOutputPath(['--bad'])).toThrow(/Unsupported argument/)
+		const updated = replaceBottleneckRegion(
+			'before\n<!-- bottlenecks:begin -->\nstale\n<!-- bottlenecks:end -->\nafter\n',
+			region,
+		)
+		expect(updated).toBe(`before\n${region}\nafter\n`)
+		expect(() => replaceBottleneckRegion('missing markers', region)).toThrow(/markers/)
 	})
 
 	it('declares all 15 sorted TLA-ts cases matching the fixtures directory', () => {

@@ -477,9 +477,21 @@ describe('SchemaMask', () => {
 			grammar: compileSchemaGrammar({ const: 'ok' }),
 			tokenizer,
 		})
-		expect(lateVocabMask.force(lateVocabMask.clear())).toBeDefined()
+		expect(lateVocabMask.force(lateVocabMask.clear())).toStrictEqual([
+			0x22,
+			0x6f,
+			0x6b,
+			0x22,
+			endId,
+		])
 		lateVocabMask.mask(lateVocabMask.clear(), new Float32Array(vocabulary))
-		expect(lateVocabMask.force(lateVocabMask.clear())).toBeDefined()
+		expect(lateVocabMask.force(lateVocabMask.clear())).toStrictEqual([
+			0x22,
+			0x6f,
+			0x6b,
+			0x22,
+			endId,
+		])
 		expect(captureError(() => lateVocabMask.force(JSON.parse('{}')))).toMatchObject({
 			code: 'ARGUMENT',
 		})
@@ -1593,7 +1605,7 @@ describe('SchemaMask vocabulary index WeakMap cache and multi-mask isolation', (
 	})
 
 	it('shares bitmask and forced-token WeakMap caches across instances without cross-grammar or forced-false pollution', () => {
-		const { tokenizer, vocabulary } = createSchemaTestTokenizer()
+		const { tokenizer, vocabulary, endId } = createSchemaTestTokenizer()
 		const byteReads = { count: 0 }
 		const encodeReads = { count: 0 }
 		const trackedTokenizer: TokenizerInterface = Object.assign(
@@ -1697,7 +1709,7 @@ describe('SchemaMask vocabulary index WeakMap cache and multi-mask isolation', (
 			vocabulary,
 		})
 		expect(byteReads.count).toBe(bytesBeforeAlt)
-		expect(altMask.force(altMask.clear())).toBeDefined()
+		expect(altMask.force(altMask.clear())).toStrictEqual([0x5b])
 		expect(Array.from(requireValue(altMask.bitset(altMask.clear(), vocabulary)))).not.toStrictEqual(
 			Array.from(bits2),
 		)
@@ -1712,7 +1724,7 @@ describe('SchemaMask vocabulary index WeakMap cache and multi-mask isolation', (
 		const afterPartialUtf8 = multiMask.advance(afterQuote, 0xc3)
 		const forcedAfterPartial = requireValue(multiMask.force(afterPartialUtf8))
 		expect(trackedTokenizer.decode(forcedAfterPartial.slice(0, -1))).toBe('\ufffda"')
-		expect(multiMask.force(multiMask.clear())).toBeDefined()
+		expect(multiMask.force(multiMask.clear())).toStrictEqual([0x22, 0xc3, 0xa9, 0x61, 0x22, endId])
 	})
 
 	it.each([

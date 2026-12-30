@@ -1457,14 +1457,24 @@ describe('KernelBackward', () => {
 		expect(plainSnap.every((item) => item.compensation === undefined)).toBe(true)
 		expect(compSnap.every((item) => item.compensation !== undefined)).toBe(true)
 		expect(compSnap.some((item) => item.compensation?.some((val) => val !== 0) === true)).toBe(true)
+		expect(matchesParameterSnapshots(compSnap, midSnap)).toBe(false)
+		expect(matchesParameterSnapshots(compSnap, plainSnap)).toBe(false)
+		await compEngine.backward.restore(midSnap)
+		const restoredMidSnap = await compEngine.backward.snapshot()
+		expect(matchesParameterSnapshots(restoredMidSnap, midSnap)).toBe(true)
 
-		// LISA rotation preserves active anchor compensation and folds leaving block compensation cleanly
-		await lisaComp.backward.zero()
-		await lisaComp.backward.accumulate(LLAMA_SPAN)
-		await lisaComp.backward.step({ ...plainOpt, step: 1, rate: 1e-4, compensated: true })
+		// LISA rotates layer 1 -> layer 0 at round 2 (`selectLisaLayers([0, 1], 1, 2)`), preserving active anchor compensation and folding leaving block compensation cleanly
+		for (let step = 1; step <= 2; step += 1) {
+			await lisaComp.backward.zero()
+			await lisaComp.backward.accumulate(LLAMA_SPAN)
+			await lisaComp.backward.step({ ...plainOpt, step, rate: 1e-4, compensated: true })
+		}
 		const lisaSnap = await lisaComp.backward.snapshot()
-		const inactiveOverlay = lisaSnap.find((s) => s.first.length === 0)
-		expect(inactiveOverlay?.compensation).toBeUndefined()
+		const inactiveOverlay = requireValue(
+			lisaSnap.find((s) => s.first.length === 0),
+			'inactive LISA overlay',
+		)
+		expect(inactiveOverlay.compensation).toBeUndefined()
 		expect(
 			lisaSnap.filter((s) => s.first.length > 0).every((s) => s.compensation !== undefined),
 		).toBe(true)
