@@ -6585,10 +6585,13 @@ The proofs behind this guide, by subject:
   - [`tests/services/ollama/daemon.test.ts`](../tests/services/ollama/daemon.test.ts): the study's daemon, over the
     real Ollama binary, creating a model with its projector, draft, renderer, and parser, a plain
     source, and a file past 2 GiB, at their pinned digests.
-- [`tests/services/llamacpp/template.test.ts`](../tests/services/llamacpp/template.test.ts): live
-  differential parity between `ChatTemplate` and bundled `llama-server.exe /apply-template` across
-  SmolLM2-135M-Instruct and Qwen3.5-0.8B, including `enableThinking`, `tools`, `tool_calls`,
-  `reasoning_content`, `role: 'tool'`, and negative controls.
+- Retired `service:llamacpp` suite (`tests/services/llamacpp/template.test.ts` and
+  `tests/services/llamacpp/lora.test.ts`, archived at local tag `archive/pre-service-trim-2026-12-29`
+  / `3930d5e6`): its `llama-server.exe /apply-template` Qwen3.5-0.8B goldens across
+  `enableThinking`, `tools`, `tool_calls`, `reasoning_content`, `role: 'tool'`, and the
+  `enableThinking` negative control are promoted into
+  [`tests/src/core/chats/ChatTemplate.test.ts`](../tests/src/core/chats/ChatTemplate.test.ts), while
+  `train`'s live `llama-server --lora` proof covers DeltaNet and Llama LoRA parity.
 - [`tests/studies`](../tests/studies): the `@orkestrel/study` studies of agreement with Ollama,
   whose declarations and sealed sets live under the `studies` directory. Over an Ollama protocol fixture
   and the tiny chat base: the reserve rule, the bar and its planted controls, the forced read, the

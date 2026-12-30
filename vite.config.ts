@@ -434,10 +434,6 @@ export function service(name: string, override?: UserConfig): UserConfig {
 	return mergeOverride(project, override)
 }
 
-export function serviceLlamacpp(override?: UserConfig): UserConfig {
-	return service('llamacpp', override)
-}
-
 export function serviceOllama(override?: UserConfig): UserConfig {
 	return service('ollama', override)
 }
@@ -548,7 +544,6 @@ export default defineConfig({
 			setupBrowser,
 			guides,
 			tree,
-			serviceLlamacpp,
 			serviceOllama,
 			studies,
 			distribution,
