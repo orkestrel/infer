@@ -2,7 +2,7 @@ import { InferError, PIECE_LIMIT, readGGUF, readGGUFHeader } from '@src/core'
 import { FileSource } from '@src/server'
 import { createRecorder } from '@orkestrel/test'
 import { createScratch } from '@orkestrel/test/server'
-import { truncateSync, writeFileSync } from 'node:fs'
+import { rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -242,5 +242,26 @@ describe('FileSource', () => {
 			code: 'SOURCE',
 			context: { offset: 0, length: 4, read: 2 },
 		})
+	})
+
+	it('reads a pattern written past 2 GiB in under 5 seconds and removes the scratch file', async () => {
+		const bigPath = join(scratch.path, 'past-2gib.bin')
+		const offset = 2 ** 31 + 16
+		const pattern = Uint8Array.of(0xde, 0xad, 0xbe, 0xef, 0x42, 0x99)
+		const started = performance.now()
+		try {
+			const handle = await open(bigPath, 'w')
+			try {
+				await handle.write(pattern, 0, pattern.length, offset)
+			} finally {
+				await handle.close()
+			}
+			const source = new FileSource(bigPath, { size: offset + pattern.length })
+			const actual = await source.read(offset, pattern.length)
+			expect(Array.from(actual)).toStrictEqual(Array.from(pattern))
+			expect(performance.now() - started).toBeLessThan(5_000)
+		} finally {
+			rmSync(bigPath, { force: true })
+		}
 	})
 })

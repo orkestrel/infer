@@ -1049,6 +1049,57 @@ describe('prepareImage', () => {
 			IMAGE_DIGEST,
 		)
 	})
+
+	it('decodes, prepares, and encodes the CgBI apple fixture and diverges on a 1-sample mutation', async () => {
+		const files = import.meta.glob<string>('../../fixtures/png/apple.png', {
+			query: '?inline',
+			import: 'default',
+			eager: true,
+		})
+		const encoded = requireValue(files['../../fixtures/png/apple.png'])
+		const bytes = Uint8Array.from(readPNGFixture(encoded))
+		expect(bytes.byteLength).toBe(661)
+		expect(await digestBytes(bytes)).toBe(
+			'6021e1f6251fc9066c4b446a7f97999eac6202e32d388bbe5e484caa01bbe6d4',
+		)
+		const raster = createPNGDecoder(bytes, { checksum: false, strict: false }).decode()
+		expect([raster.width, raster.height, raster.samples.length]).toStrictEqual([13, 11, 429])
+		const image = prepareImage(raster, IMAGE_PROJECTOR)
+		expect(image.grid).toStrictEqual({ width: 128, height: 96, columns: 4, rows: 3 })
+		const imageDigest = await digestBytes(new Uint8Array(Float32Array.from(image.values).buffer))
+		expect(imageDigest).toBe('74319599ad1d9721c469107cdbb5cf9b628674a6cf876a23feabab1eadef1308')
+
+		const movedSamples = raster.samples.slice()
+		movedSamples[0] = ((movedSamples[0] ?? 0) + 1) & 255
+		const movedImage = prepareImage({ ...raster, samples: movedSamples }, IMAGE_PROJECTOR)
+		const movedDigest = await digestBytes(
+			new Uint8Array(Float32Array.from(movedImage.values).buffer),
+		)
+		expect(movedDigest).toBe('3db682ab8487c189ea78444900cf5c61b8ad001d050367d2f3d480ffee8048ce')
+		expect(movedDigest).not.toBe(imageDigest)
+
+		const { backbone, encoder } = await createImageChat()
+		onTestFinished(async () => {
+			await Promise.all([backbone.destroy(), encoder.destroy()])
+		})
+		const embeddings = await encodeImages(
+			[
+				{
+					id: 'm1',
+					role: 'user',
+					content: 'a',
+					images: [encoded.slice(encoded.indexOf(',') + 1)],
+				},
+			],
+			encoder,
+		)
+		const direct = await encoder.encode(prepareImage(raster, IMAGE_CHAT_PROJECTOR))
+		const movedEncoded = await encoder.encode(
+			prepareImage({ ...raster, samples: movedSamples }, IMAGE_CHAT_PROJECTOR),
+		)
+		expect(embeddings).toStrictEqual([direct])
+		expect(movedEncoded.digest).not.toBe(direct.digest)
+	})
 })
 
 describe('byte and range helpers', () => {

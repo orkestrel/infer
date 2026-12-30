@@ -10,6 +10,8 @@ import {
 	CHAT_TEMPLATE_RENDER_REFUSALS,
 	HYBRID_OPTION_TEMPLATE,
 	QWEN35_CHAT_RENDERS,
+	QWEN35_CHAT_TEMPLATE,
+	QWEN35_TOOL_RENDERS,
 	SMOLLM2_CHAT_TEMPLATE,
 	SMOLLM2_RENDERS,
 } from '../../../setup.js'
@@ -66,6 +68,44 @@ describe('ChatTemplate', () => {
 			expect(template.render(fixture.messages, { addGenerationPrompt: fixture.prompt })).toBe(
 				fixture.expected,
 			)
+		})
+	})
+
+	describe('the Qwen3.5-0.8B GGUF template (P1)', () => {
+		const template = new ChatTemplate({
+			source: QWEN35_CHAT_TEMPLATE,
+			eosToken: QWEN35_TOOL_RENDERS.eosToken,
+		})
+
+		it('matches llama-server goldens byte for byte across enableThinking, tools, tool_calls, and reasoning_content', () => {
+			expect(
+				template.render(QWEN35_TOOL_RENDERS.conversation, {
+					addGenerationPrompt: true,
+					tools: QWEN35_TOOL_RENDERS.tools,
+					enableThinking: true,
+				}),
+			).toBe(QWEN35_TOOL_RENDERS.thinkingTrue)
+			expect(
+				template.render(QWEN35_TOOL_RENDERS.conversation, {
+					addGenerationPrompt: true,
+					tools: QWEN35_TOOL_RENDERS.tools,
+					enableThinking: false,
+				}),
+			).toBe(QWEN35_TOOL_RENDERS.thinkingFalse)
+		})
+
+		it('diverges on the negative control when enableThinking flips', () => {
+			const on = template.render(QWEN35_TOOL_RENDERS.negativeMessages, {
+				addGenerationPrompt: true,
+				enableThinking: true,
+			})
+			const off = template.render(QWEN35_TOOL_RENDERS.negativeMessages, {
+				addGenerationPrompt: true,
+				enableThinking: false,
+			})
+			expect(on).toBe(QWEN35_TOOL_RENDERS.negativeTrue)
+			expect(off).toBe(QWEN35_TOOL_RENDERS.negativeFalse)
+			expect(on).not.toBe(off)
 		})
 	})
 
