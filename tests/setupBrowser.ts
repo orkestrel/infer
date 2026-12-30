@@ -33,7 +33,6 @@ import {
 	buildAttendPass,
 	buildExpertPass,
 	buildGatePass,
-	buildHeadGGUF,
 	buildMultiplyPasses,
 	buildPassBuffers,
 	buildPassValues,
@@ -41,16 +40,13 @@ import {
 	computeMemoryLayout,
 	computePieces,
 	computeProjectorLayout,
-	computeTopK,
 	computeWeightLayout,
 	createBackbone,
 	createBatchScheduler,
 	createGraphicsBackward,
 	createGraphicsForward,
-	createHead,
 	createHTTPSource,
 	createKernelBackward,
-	createInferJudge,
 	createInferProvider,
 	createPassBuffer,
 	createSampler,
@@ -98,11 +94,8 @@ import { createRecorder, parseMatrix, requireValue } from '@orkestrel/test'
 import browserRoutingMatrixSource from './fixtures/matrices/browserRouting.md?raw'
 import {
 	bindPassState,
-	BLOCK_MATRICES,
 	buildMultiplyCase,
 	buildPassMatrix,
-	buildProbeHeadFixtures,
-	buildSeededProbeHeads,
 	buildTinyBase,
 	buildTinyHybridBase,
 	buildTinyImage,
@@ -113,20 +106,14 @@ import {
 	computePassGamma,
 	computePassProducts,
 	createBackboneOptions,
-	createBlockContext,
-	createFloatBlockContext,
 	createRecordingSource,
-	cutState,
 	drawPassValues,
 	padPassBytes,
 	PASS_BLOCK_BOUND,
 	PASS_FLUSH,
 	PASS_LIMITS,
-	PASS_SHAPES,
 	PASS_UNIT,
 	pickKernelBackwardOptions,
-	PROBE_CATEGORIES,
-	PROBE_QUESTIONS,
 	readRegion,
 	TINY_HYBRID_LIMIT,
 	writeMoEFormatSlice,
@@ -773,7 +760,7 @@ declare module 'vitest/browser' {
 	}
 }
 
-// The page arms of the harness `s2-read` runs. `tests/setupOllama.ts` calls each by name on a page
+// The page arms of the harness `service:models` runs. `tests/setupModels.ts` calls each by name on a page
 // it serves and launches, with an input and a result that are JSON values, so each arm loads what it
 // needs, reads, destroys what it made, and returns plain data the Node side scores.
 
@@ -988,307 +975,6 @@ export async function readPageHost(input: { readonly workers: number }): Promise
 		workers: input.workers,
 		concurrency: navigator.hardwareConcurrency,
 	}
-}
-
-/**
- * Reads scenarios on the graphics half as `StudyAgreementReader.read` forces them: the prompt
- * forwarded once, then one position at a time, each pick the highest logit; a scenario with no forced
- * ids is a harness fault.
- *
- * @param input - The file, the limit, and the requests
- * @returns The reads, the times, the backbone's digest, and the adapter
- */
-export async function readPageAgreement(input: PageAgreementInput): Promise<PageAgreement> {
-	const adapter = await readPageAdapter()
-	const started = performance.now()
-	const backbone = await loadPageBackbone(input.url, input.limit, true, 1, true)
-	const load = performance.now() - started
-	const begun = performance.now()
-	try {
-		const readings = []
-		for (const { id, tokens, ids } of input.requests) {
-			if (ids === undefined) continue
-			const picks = []
-			for (const position of Array.from({ length: ids.length + 1 }, (_, index) => index)) {
-				const logits = await backbone.predict([...tokens, ...ids.slice(0, position)])
-				picks.push(requireValue(computeTopK(logits, 1)[0], 'the top pick'))
-			}
-			readings.push([id, { prompt: tokens.length, tokens: [...ids], picks }] as const)
-		}
-		return {
-			rows: {
-				readings,
-				harness: input.requests.flatMap(({ id, ids }) => (ids === undefined ? [id] : [])),
-			},
-			load,
-			read: performance.now() - begun,
-			custody: backbone.digest,
-			...(adapter === undefined ? {} : { adapter }),
-		}
-	} finally {
-		await backbone.destroy()
-	}
-}
-
-/**
- * Reads each prompt's greedy reply on the graphics half, then on the CPU half over Web Workers with
- * the gap between its top two logits at each position, one backbone at a time. Both halves read the
- * same fixed-length `predict` loop, so each writes `input.tokens` tokens with no stop on either.
- *
- * @param input - The file, the limit, the prompts, the tokens, and the workers
- * @returns One reading per prompt, in order, and the adapter
- */
-export async function readPageGreedy(
-	input: PageGreedyInput,
-): Promise<{ readonly readings: readonly PageGreedy[]; readonly adapter?: PageAdapter }> {
-	const adapter = await readPageAdapter()
-	const graphics = await loadPageBackbone(input.url, input.limit, true, 1, false)
-	const replies = []
-	try {
-		for (const prompt of input.prompts) {
-			const tokens = []
-			for (const _ of Array.from({ length: input.tokens })) {
-				const logits = await graphics.predict([...prompt, ...tokens])
-				const [first = 0] = computeTopK(logits, 1)
-				tokens.push(first)
-			}
-			replies.push(tokens)
-		}
-	} finally {
-		await graphics.destroy()
-	}
-	const cpu = await loadPageBackbone(input.url, input.limit, false, input.workers, false)
-	try {
-		const readings = []
-		for (const [index, prompt] of input.prompts.entries()) {
-			const tokens = []
-			const margins = []
-			for (const _ of Array.from({ length: input.tokens })) {
-				const logits = await cpu.predict([...prompt, ...tokens])
-				const [first = 0, second = 0] = computeTopK(logits, 2)
-				tokens.push(first)
-				margins.push((logits[first] ?? Number.NaN) - (logits[second] ?? Number.NaN))
-			}
-			readings.push({ graphics: replies[index] ?? [], cpu: tokens, margins })
-		}
-		return { readings, ...(adapter === undefined ? {} : { adapter }) }
-	} finally {
-		await cpu.destroy()
-	}
-}
-
-/**
- * Reads the page's graphics half against its CPU half on Web Workers, interleaved: each round runs a
- * prefill and each prompt's greedy decode on the graphics half, again on the graphics half as the
- * identical side, and on the workers, the order turning every round. Round 0 is a warm round the
- * Node side does not read.
- *
- * @param input - The file, the limit, the rounds, the prompts, the prefill, the decode length, and the workers
- * @returns Every row, in the order it was read, and the adapter
- */
-export async function readPageSpeed(
-	input: PageSpeedInput,
-): Promise<{ readonly rows: readonly PageSpeedRow[]; readonly adapter?: PageAdapter }> {
-	const adapter = await readPageAdapter()
-	const graphics = await loadPageBackbone(input.url, input.limit, true, 1, false)
-	const workers = await loadPageBackbone(input.url, input.limit, false, input.workers, false)
-	const rows: PageSpeedRow[] = []
-	try {
-		for (const round of Array.from({ length: input.rounds + 1 }, (_, index) => index)) {
-			const sides: ReadonlyArray<readonly [PageSpeedRow['side'], BackboneInterface]> = [
-				['graphics', graphics],
-				['workers', workers],
-				['again', graphics],
-			]
-			for (const [side, backbone] of round % 2 === 0 ? sides : sides.toReversed()) {
-				// Wake discrete GPU clocks after the ~15 s CPU workers arm before timing prefill.
-				if (side !== 'workers') {
-					await backbone.predict(input.prefill.slice(0, Math.min(64, input.prefill.length)))
-				}
-				await backbone.embed([input.prefill[0] === 1 ? 2 : 1], 1)
-				const begun = performance.now()
-				await backbone.predict(input.prefill)
-				rows.push({
-					round,
-					side,
-					measure: 'prefill',
-					prompt: -1,
-					value: (1000 * input.prefill.length) / (performance.now() - begun),
-				})
-				for (const [prompt, tokens] of input.prompts.entries()) {
-					await backbone.embed([tokens[0] === 1 ? 2 : 1], 1)
-					const started = performance.now()
-					const times = []
-					for await (const _ of backbone.generate(tokens, { limit: input.decode })) {
-						times.push(performance.now())
-					}
-					const first = times[0] ?? Number.NaN
-					const last = times.at(-1) ?? Number.NaN
-					rows.push({ round, side, measure: 'first', prompt, value: first - started })
-					rows.push({
-						round,
-						side,
-						measure: 'decode',
-						prompt,
-						value: (1000 * (times.length - 1)) / (last - first),
-					})
-				}
-			}
-		}
-		return { rows, ...(adapter === undefined ? {} : { adapter }) }
-	} finally {
-		await Promise.all([graphics.destroy(), workers.destroy()])
-	}
-}
-
-/**
- * Reads one judge call on the graphics half: per repeat, a fresh backbone, a seeded binary head at
- * the depth, two untimed calls, then the timed calls on a state of the limit's length.
- *
- * @param input - The file, the limit, the depth, the text, the repeats, and the calls
- * @returns Each repeat's call times in milliseconds, and the adapter
- */
-export async function readPageJudge(
-	input: PageJudgeInput,
-): Promise<{ readonly repeats: ReadonlyArray<readonly number[]>; readonly adapter?: PageAdapter }> {
-	const adapter = await readPageAdapter()
-	const repeats = []
-	for (const _ of Array.from({ length: input.repeats })) {
-		const backbone = await loadPageBackbone(input.url, input.limit, true, 1, false)
-		try {
-			const state = requireValue(
-				cutState(backbone.tokenizer, input.readme, input.limit),
-				`a state of ${input.limit} tokens`,
-			)
-			const [, correction] = await buildProbeHeadFixtures(
-				buildSeededProbeHeads(backbone.architecture.dimension, PROBE_CATEGORIES.length),
-				backbone.digest,
-				input.depth,
-				'd'.repeat(64),
-			)
-			const judge = createInferJudge({
-				backbone,
-				heads: [
-					await createHead(new MemorySource(buildHeadGGUF(correction.record, correction.weights)), {
-						backbone,
-					}),
-				],
-			})
-			const request = { state, questions: { correction: PROBE_QUESTIONS.correction } }
-			const signal = new AbortController().signal
-			const elapsed = []
-			for (const call of Array.from({ length: input.calls + 2 }, (_call, index) => index - 2)) {
-				const begun = performance.now()
-				const reply = await judge.ask(request, signal)
-				if (Object.keys(reply.answers).join() !== 'correction') {
-					throw new Error(
-						`The judge answered ${Object.keys(reply.answers).join()}, not correction.`,
-					)
-				}
-				elapsed.push([call, performance.now() - begun] as const)
-			}
-			repeats.push(elapsed.flatMap(([call, time]) => (call >= 0 ? [time] : [])))
-		} finally {
-			await backbone.destroy()
-		}
-	}
-	return { repeats, ...(adapter === undefined ? {} : { adapter }) }
-}
-
-/**
- * Measures one synchronous call's duration in milliseconds, doubling batch repetitions when the
- * host clock quantizes a single call to `0` (for example Chromium's 5 µs isolated timer).
- *
- * @param run - Synchronous operation to time
- * @param now - Optional monotonic millisecond clock function
- * @returns Per-call duration in milliseconds
- */
-export function measureCallMs(run: () => void, now?: () => number): number {
-	for (let shift = 0; shift <= 16; shift += 1) {
-		const calls = 2 ** shift
-		const begun = now === undefined ? performance.now() : now()
-		for (let step = 0; step < calls; step += 1) {
-			run()
-		}
-		const elapsed = (now === undefined ? performance.now() : now()) - begun
-		if (elapsed > 0) return elapsed / calls
-	}
-	return 0
-}
-
-/**
- * Times each block format's multiply at each token count: on the CPU, the WebAssembly kernel over
- * `createBlockContext`'s planted matrix on the serial executor; on the graphics device, the pass of
- * `buildMultiplyCase` for every format, `F32` and `BF16` included, read back once.
- *
- * @param input - The token counts and the repeats
- * @returns Every row, and the adapter
- */
-export async function readPageKernels(
-	input: PageKernelsInput,
-): Promise<{ readonly rows: readonly PageKernelRow[]; readonly adapter?: PageAdapter }> {
-	const adapter = await readPageAdapter()
-	const rows: PageKernelRow[] = []
-	for (const [format] of BLOCK_MATRICES) {
-		for (const count of input.counts) {
-			for (const { context, command } of [
-				createBlockContext(format, count),
-				createFloatBlockContext(format, count),
-			]) {
-				const executor = createSerialExecutor()
-				await executor.start(context)
-				try {
-					const times = Array.from({ length: input.repeats }, () =>
-						measureCallMs(() => {
-							executor.multiply(command)
-						}),
-					)
-					rows.push({
-						side: 'cpu',
-						format: command.format,
-						count,
-						rows: command.rows,
-						columns: command.columns,
-						times,
-					})
-				} finally {
-					await executor.destroy()
-				}
-			}
-		}
-	}
-	const pass = await openPassDevice()
-	try {
-		const formats: readonly WeightFormat[] = [
-			'F32',
-			'BF16',
-			...BLOCK_MATRICES.map(([format]) => format),
-		]
-		for (const format of formats) {
-			for (const count of input.counts) {
-				const kase = buildMultiplyCase(format, count, pass.limits)
-				await runPassCase(pass.device, kase)
-				const times = []
-				for (const _ of Array.from({ length: input.repeats })) {
-					const begun = performance.now()
-					await runPassCase(pass.device, kase)
-					times.push(performance.now() - begun)
-				}
-				const [shapeRows, shapeColumns] = PASS_SHAPES[format]
-				rows.push({
-					side: 'graphics',
-					format,
-					count,
-					rows: shapeRows,
-					columns: shapeColumns,
-					times,
-				})
-			}
-		}
-	} finally {
-		pass.device.destroy()
-	}
-	return { rows, ...(adapter === undefined ? {} : { adapter }) }
 }
 
 /**

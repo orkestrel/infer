@@ -1,24 +1,21 @@
-// The service project's readiness: the pinned SmolLM2-135M, SmolLM2-135M-Instruct, and
-// SmolLM2-360M-Instruct files, Ollama's three SmolLM2-135M-Instruct files, and Ollama's
-// Qwen3.5-0.8B file must be present, each pinned file with its pinned digest, and `STUDY_OLLAMA`
-// must name the Ollama binary the live preparation runs, before any proof runs. A missing or changed
-// input fails the project loudly.
+// Readiness check for the Ollama-free `service:models` project: verifies only the four active
+// model artifact sets (`INSTRUCT_PIN`, `SMOLLM2_Q8_PIN`, `SMOLLM2_Q4KM_PIN`, and `QWEN35_PIN`
+// alongside its projector and draft files). Requires no `STUDY_OLLAMA` binary.
 import {
-	INSTRUCT_360M_PIN,
 	INSTRUCT_PIN,
-	MODEL_PIN,
-	OLLAMA_MODELS,
+	QWEN35_DRAFT_PIN,
 	QWEN35_PIN,
+	QWEN35_PROJECTOR_PIN,
 	requireModel,
+	SMOLLM2_Q4KM_PIN,
+	SMOLLM2_Q8_PIN,
 } from './setupServer.js'
-import { readStudyOllamaExecutable } from './setupStudy.js'
-
-readStudyOllamaExecutable()
 
 await Promise.all([
-	requireModel(MODEL_PIN),
 	requireModel(INSTRUCT_PIN),
-	requireModel(INSTRUCT_360M_PIN),
+	requireModel(SMOLLM2_Q8_PIN),
+	requireModel(SMOLLM2_Q4KM_PIN),
 	requireModel(QWEN35_PIN),
-	...OLLAMA_MODELS.map((model) => requireModel(model.pin)),
+	requireModel(QWEN35_PROJECTOR_PIN),
+	requireModel(QWEN35_DRAFT_PIN),
 ])

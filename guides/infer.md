@@ -1334,7 +1334,8 @@ gives the median ratio with its lowest and highest round beside an identical-sid
 256-token prefill and 48 greedy tokens on each of the three sealed draft prompts. The following
 readings hold:
 
-- **The CPU against Ollama.** `tests/services/ollama/generation.test.ts`, under `infer against a
+- **The CPU against Ollama.** `tests/services/ollama/generation.test.ts` (archived at
+  `archive/pre-service-trim-2026-12-29` / `3930d5e6`), under `infer against a
   dedicated Ollama daemon over 15 Node workers`, reads Ollama's rate over infer's on the same file,
   against a dedicated CPU daemon. On Qwen3.5-0.8B's `q8_0` file, with its draft file proposing 2
   tokens a step: prefill 2.357, decode 1.506, 1.548, and 1.465, and drafted decode 1.308, 1.434,
@@ -1349,16 +1350,19 @@ readings hold:
   workers, read 46.68 tokens per second, the 1,024-token prefill in 3,459.6 ms, and the first token
   in 136.4 ms, against the recorded 35.7, 3,826, and 133.1. The case bars the first-token median at
   0.85 of the recorded speed, and the rate and the prefill at 0.8.
-- **The draft.** `tests/services/ollama/draft.test.ts`, under `the draft against plain generation
+- **The draft.** `tests/services/ollama/draft.test.ts` (archived at
+  `archive/pre-service-trim-2026-12-29` / `3930d5e6`), under `the draft against plain generation
   on the three sealed draft prompts, fast and unsalted, over 15 Node workers`, reads drafted
   generation's time over plain generation's on Qwen3.5-0.8B: 0.960 (0.908 to 1.054) on the moon
   prompt, 0.863 (0.788 to 0.869) on the days of the week, and 0.927 (0.740 to 0.980) on 12 times 12,
   every drafted run's tokens equal to the plain run's.
-- **The judge.** In a page, `tests/services/ollama/harness.test.ts`, under `harness judge page`,
+- **The judge.** In a page, `tests/services/ollama/harness.test.ts` (archived at
+  `archive/pre-service-trim-2026-12-29` / `3930d5e6`), under `harness judge page`,
   reads one judge call on Qwen3.5-0.8B's `q8_0` file on the graphics half, at the 128-token limit
   through a seeded binary head: p50s of 160.8, 158.7, and 159.9 ms at depth 12 over three repeats of
   41 calls, within the 450 ms bar, and 316.8, 316.1, and 317.6 ms at depth 24. On 15 Node workers,
-  `tests/services/ollama/judge.test.ts` read p50s of 548.5, 558.0, and 593.7 ms at depth 12 over 101
+  `tests/services/ollama/judge.test.ts` (archived at `archive/pre-service-trim-2026-12-29` /
+  `3930d5e6`) read p50s of 548.5, 558.0, and 593.7 ms at depth 12 over 101
   calls in three solo runs, and 1,096.7, 1,098.5, and 1,195.0 ms at depth 24. The bar sits on the
   graphics path in a page by the user's ruling of 2026-11-29, and the CPU reading holds none.
   SmolLM2-135M's calibration read a median of 83.7 ms at a 75-token state and a p50 of 131.3 ms at
@@ -1380,7 +1384,8 @@ readings hold:
   4.523, about 9.3 s against 2.0 to 2.9 s), its identical sides holding 1: the encode takes about
   6.0 s of it, with the GELU read from a table of every half-precision input (`buildGELUTable`).
   It read 11.70 before that table, and the user's ruling of 2026-11-30 settles the reading as read
-  (`tests/services/ollama/generation.test.ts`, `describe('the 640 × 480 image prompt’s first token
+  (`tests/services/ollama/generation.test.ts`, archived at `archive/pre-service-trim-2026-12-29` /
+  `3930d5e6`, `describe('the 640 × 480 image prompt’s first token
   against a dedicated Ollama daemon over 15 Node workers')`; the record,
   the immutable release tag `v0.0.1` (`60bd63db`, Step 2 solo readings, sections `s2-read` and `s2-gelu`)).
 - **The kernels.** `harness kernels page` times each format's multiply at 1 and 64 tokens in the
@@ -1394,8 +1399,8 @@ readings hold:
   SmolLM2-135M-Instruct's three Ollama files in the page to Node's strict tokens on the CPU half,
   and the graphics half writes the same count of tokens on the hardware adapter.
 
-Step 4's readings come from solo runs of [`tests/services/ollama/performance.test.ts`](../tests/services/ollama/performance.test.ts)
-and [`tests/services/ollama/schema.test.ts`](../tests/services/ollama/schema.test.ts)
+Step 4's readings come from solo runs of [`tests/services/models/performance.test.ts`](../tests/services/models/performance.test.ts)
+and [`tests/services/models/schema.test.ts`](../tests/services/models/schema.test.ts)
 on 2026-12-01 on the same Intel Core i7-10700 beside the NVIDIA GeForce GTX 1660 SUPER
 (`{"vendor":"nvidia","architecture":"turing","fallback":false}`, WebGPU `subgroups` and `f16`
 active):
@@ -1627,7 +1632,8 @@ digest is `ac4727cfd8fd1802dc5bb4fac7c2cda4c6ea43ba70c17bc4a4ac8255a4a26f23`, an
 dedicated CPU daemon, with `size_vram` 0 in every result, and recorded one sealed Study result per
 scenario on 2026-11-25, committed as one replay under its own digest. Infer read in the strict mode
 on 15 Node workers at a 2,048-token limit on 2026-11-25, and recorded the SHA-256 of its rows
-before it read any score. `tests/services/ollama/qwen.test.ts` scores those committed rows under that
+before it read any score. `tests/services/ollama/qwen.test.ts` (archived at
+`archive/pre-service-trim-2026-12-29` / `3930d5e6`) scores those committed rows under that
 digest. The following table holds, per stratum, the decisive positions that agree of those read,
 and every position that agrees, decisive or not:
 
@@ -1665,7 +1671,7 @@ its SHA-256, `a9d0a3e1d8c91732a3812becd31f8d4a8ff57414903f226306069f0437e2ac50`.
 `qwen4b` set, one mixed stratum of 30 main and 10 reserve scenarios, drawn at seed 20,261,128, apart
 from every preceding set, and sealed before infer answered any of it. Infer read in the strict mode
 on 15 Node workers at a 2,048-token limit, and recorded the SHA-256 of its rows before it read any
-score. [`tests/services/ollama/qwen4b.test.ts`](../tests/services/ollama/qwen4b.test.ts) scores those rows against
+score. `tests/services/ollama/qwen4b.test.ts` (archived at `archive/pre-service-trim-2026-12-29` / `3930d5e6`) scores those rows against
 the committed replay: 640 of 641 decisive positions agree, past the bar and its floor of 384, with
 no reserve scenario drawn, and infer's token count equals Ollama's `prompt_eval_count` on all 40
 prompts. The one decisive disagreement is at position 2 of `qwen4b-012`; what it brings due sits in
@@ -1679,7 +1685,7 @@ The following readings compare infer with Ollama 0.40.19 serving `qwen3.5:0.8b`,
 sealed set, whose rows Ollama answered on a dedicated CPU daemon; the study refuses a daemon whose
 model reports video memory.
 
-- **Renders.** [`tests/services/ollama/renders.test.ts`](../tests/services/ollama/renders.test.ts) reads infer's
+- **Renders.** `tests/services/ollama/renders.test.ts` (archived at `archive/pre-service-trim-2026-12-29` / `3930d5e6`) reads infer's
   renders of the `renders` set against Ollama's `_debug_render_only` text: of its 48 main rows, the
   45 whose requests hold no tool with an `items` field of its own are equal byte for byte, and each
   of the other 3, `renders-038`, `-041`, and `-044`, differs by that one segment alone. The 3
@@ -1687,7 +1693,7 @@ model reports video memory.
   equality on every row, is unmet on those 3 rows; see [Deferred and limits](#deferred-and-limits).
   As the control, a render with the first tool's `name` moved after its other members differs from
   Ollama's prompt on every main row with tools that infer renders equal.
-- **Replies.** [`tests/services/ollama/replies.test.ts`](../tests/services/ollama/replies.test.ts) feeds infer's
+- **Replies.** `tests/services/ollama/replies.test.ts` (archived at `archive/pre-service-trim-2026-12-29` / `3930d5e6`) feeds infer's
   streaming parser each reply's retained text, and infer gives Ollama's `thinking`, `content`, and
   `tool_calls` on all 44 read rows of the `replies` set, which hold no reply of the `thinking`
   class, and on 15 further rows of that set and its supplement, `addenda`: 5 of the `thinking`
@@ -1697,7 +1703,7 @@ model reports video memory.
   `</tool_call>` changes the parse on each of the 11 read rows that hold it, and removing `</think>`
   changes it on each of the 3 closed supplement rows. Before a tool call, removing `</think>` leaves
   the parse unchanged, because `<tool_call>` closes the reasoning itself.
-- **Presence penalty.** [`tests/services/ollama/penalty.test.ts`](../tests/services/ollama/penalty.test.ts) forces
+- **Presence penalty.** `tests/services/ollama/penalty.test.ts` (archived at `archive/pre-service-trim-2026-12-29` / `3930d5e6`) forces
   infer, in the strict mode, on the prompt and Ollama's emitted tokens of each of the 24 main rows
   of the `presence` set, reading each row up to its first entry whose bytes map to no single token
   id, which cuts `presence-012` after 65 entries. Infer's token count equals Ollama's
@@ -1707,12 +1713,12 @@ model reports video memory.
   1.0 nat. Infer picks Ollama's token at 1,470 of 1,470 decisive positions, past the bar of 99.5%
   over at least 384. As the controls, infer without the penalty picks it at 1,447 of 1,470, under
   the bar, and Ollama's own unpenalized top token equals the emitted one at 1,445 of 1,470.
-- **Draft.** [`tests/services/ollama/draft.test.ts`](../tests/services/ollama/draft.test.ts) proves
+- **Draft.** `tests/services/ollama/draft.test.ts` (archived at `archive/pre-service-trim-2026-12-29` / `3930d5e6`; greedy equality now covered by [`tests/services/models/smoke.test.ts`](../tests/services/models/smoke.test.ts)) proves
   infer's greedy tokens with the draft block equal its tokens without it on all 10 main prompts of
   the sealed `draft` set, equal Ollama's on 9 of 10, and first diverge on `main-4` at a
   non-decisive 0.019-nat margin, with the wrong-`eh_proj` control keeping tokens while dropping the
   accepted share outside tolerance.
-- **Image pixels and resize.** [`tests/services/ollama/images.test.ts`](../tests/services/ollama/images.test.ts)
+- **Image pixels and resize.** `tests/services/ollama/images.test.ts` (archived at `archive/pre-service-trim-2026-12-29` / `3930d5e6`)
   reads a committed recording, `tests/services/ollama/fixtures/pixels.json`, in which Ollama, serving the
   model with its projector, answered each read raw row of the `images` set and of the `addenda`
   supplement's JPEG strata with each image of the request replaced by a PNG of infer's decoded and
@@ -1720,7 +1726,7 @@ model reports video memory.
   entry for entry. As the control, all 47 requests that change one sample of one image by one level
   move at least one log-probability. The reading holds infer's decoding and resize alone; the
   following readings hold its encoder and its forward over image rows.
-- **Image prompts.** [`tests/services/ollama/images.test.ts`](../tests/services/ollama/images.test.ts) scores infer's
+- **Image prompts.** `tests/services/ollama/images.test.ts` (archived at `archive/pre-service-trim-2026-12-29` / `3930d5e6`) scores infer's
   committed rows, computed on 2026-11-29 before any comparison with Ollama's tokens, in two parts:
   the `images` set, and the `addenda` supplement's JPEG strata. Each part reads its main and swap
   rows and neither its reserve nor its open rows, each raw row in the strict mode, forced on Ollama's
@@ -1757,7 +1763,8 @@ model reports video memory.
   at 4.48 to 7.43 nat, and one planted at the first non-decisive position reads non-decisive, at 0.19
   to 0.89 nat.
 
-The graphics half agrees with Ollama in a page. `tests/services/ollama/harness.test.ts`, under
+The graphics half agrees with Ollama in a page. `tests/services/ollama/harness.test.ts` (archived
+at `archive/pre-service-trim-2026-12-29` / `3930d5e6`), under
 `harness agreement`, forces the sealed Qwen3.5-0.8B set's continuations through `predict` on a
 backbone over `createGraphicsForward`, in the pinned Chromium on the NVIDIA card, not a fallback
 adapter, with the `q8_0` file served by byte range through `createRangeHandler` and its digest
@@ -1888,7 +1895,8 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
 - **SmolLM2-360M-Instruct's compressed files.** The agreement reading runs SmolLM2-135M-Instruct's
   three files alone. The 360M files come in when a defect only a wider row shows; the user left
   them out of item 4 as redundant on 2026-11-28.
-- **The decoders against reference weights.** `tests/services/ollama/decoders.test.ts` reads infer's
+- **The decoders against reference weights.** `tests/services/ollama/decoders.test.ts` (archived at
+  `archive/pre-service-trim-2026-12-29` / `3930d5e6`) reads infer's
   decoders against unquantized weights, and its strict kernels against the decoded weights. A
   compressed format stores each run of weights under a step, the spacing between the neighbouring
   values the run can hold. A decoded element passes when it sits within half a step of the reference
@@ -1905,6 +1913,7 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   reading comes in when a decisive disagreement the agreement reading can't explain shows.
 - **The rounding readings on SmolLM2-135M-Instruct's compressed files.** About a third of each
   file's positions are close, Ollama's top two under 1 nat apart. `tests/services/ollama/fidelity.test.ts`
+  (archived at `archive/pre-service-trim-2026-12-29` / `3930d5e6`)
   reads infer's rows on each file, quantized as Ollama wrote it and decoded to F32, from fixtures
   committed under their digests: the arms pick differently at 120 clean positions on `q8_0`, 156
   on `q6_K`, and 145 on `q4_K_M`, none decisive. The decoded arm agrees with Ollama at 69, 81, and
@@ -2052,7 +2061,7 @@ condition that brings its piece in, and where a `ROADMAP.md` item plans it, the 
   surface; see [Chat templates](#chat-templates).
 - **Hosts.** Only the strict mode is proven identical across hosts; the fast mode across CPUs comes
   in when a consumer claims it. The browser gates run tiny bases, and the real files run in a page
-  from the `service:ollama` project's harness, which launches the pinned Chromium with
+  from the `service:models` project's harness, which launches the pinned Chromium with
   `--force_high_performance_gpu` so that WebGPU takes the NVIDIA card rather than the integrated
   one. Which card a consumer's browser picks is outside infer.
 - **Two devices at the same time.** Two WebGPU devices that compute at the same time in one browser
@@ -6518,73 +6527,31 @@ The proofs behind this guide, by subject:
   `THREAD_FAULT_RECORDER` writes and `checkThreadFault` reads.
 - [`tests/src/core/tokenizers/WordMerge.test.ts`](../tests/src/core/tokenizers/WordMerge.test.ts):
   the merge against the rescanning merge it replaced, over seeded words and merge lists.
-- [`tests/services/ollama`](../tests/services/ollama): the live readings on SmolLM2-135M, the judge call's latency
-  at 75 tokens and at the admitted state limit included, on SmolLM2-135M-Instruct and
-  SmolLM2-360M-Instruct, each imported with its `tokenizer_config.json`, on Qwen3.5-0.8B from
-  Ollama's `q8_0` blob, and on Qwen3.5-4B from Ollama's `q4_K_M` blob, with the readings over
-  committed recordings of Ollama:
-  - [`tests/services/ollama/backbone.test.ts`](../tests/services/ollama/backbone.test.ts): on each Instruct file,
-    `predict` after an extension and after a divergence of the cached sequence, against a fresh
-    backbone, bit for bit in the strict mode, on 15 Node workers and on the serial executor;
-  - [`tests/services/ollama/generation.test.ts`](../tests/services/ollama/generation.test.ts): on each Instruct
-    file, a greedy reply to a rendered chat prompt that ends on `<|im_end|>` and decodes cleanly,
-    and the generation speed bar in each mode, which fails below 0.8 of the speed recorded on the
-    reference host; on SmolLM2-360M-Instruct, a greedy and a seeded generation from the rendered
-    chat prompt that write the committed tokens and reasons on the serial executor and on 15 Node
-    workers, where a moved seed writes others; on Qwen3.5-0.8B, one greedy user turn through
-    `createAgent` with the Qwen3.5 format and thinking off that decodes cleanly and ends on
-    `<|im_end|>`, which the case requires;
-  - [`tests/services/ollama/provider.test.ts`](../tests/services/ollama/provider.test.ts): a reply streamed through
-    `createAgent` with its default options from a provider with its default sampler, its deltas,
-    usage, and model stop checked against the prompt and draws the backbone recorded, and
-    `truncated` at a token cap;
-  - [`tests/services/ollama/ollama.test.ts`](../tests/services/ollama/ollama.test.ts): the agreement reading's
-    dedicated Ollama store, created from infer's SmolLM2-135M-Instruct import with the model the
-    135M profile pins, then served on its dedicated port with the CPU-only environment, where
-    `/api/ps` reports no video memory, for one raw greedy reply, each daemon stopped by its process
-    tree;
-  - [`tests/services/ollama/compressed.test.ts`](../tests/services/ollama/compressed.test.ts): on each of Ollama's
-    three SmolLM2-135M-Instruct files, over the committed replays
-    `tests/services/ollama/fixtures/compressed{Q8,Q6K,Q4KM}.json` of the fresh sealed set's recordings, each
-    read under its pinned digest: custody against the census digest, infer's rows under the digest
-    recorded before any score, the bar per stratum, the shifted read and each planted file fault
-    below the bar, every disagreement's margin, 16 greedy tokens equal on the serial executor and
-    on Node workers, and, on the `q4_K_M` file, a reply streamed through `createAgent` with its
-    default options;
-  - [`tests/services/ollama/recording.test.ts`](../tests/services/ollama/recording.test.ts): over the installed
-    guides and the file `tests/services/ollama/fixtures/recording.json`, a committed replay of the 2026-11-20 reading's three sealed SmolLM2-135M-Instruct recordings
-    read under its pinned digest: the sealed set and its supplements drawn again from their seed
-    and prompts to the committed values, whose committed bytes carry the sealed digests, a moved
-    seed drawing another set, and the replay read on 15 Node workers to the figures in § Agreement
-    with Ollama, with the flipped arm and the shifted read below the bar in every stratum;
-  - [`tests/services/ollama/qwen.test.ts`](../tests/services/ollama/qwen.test.ts): on Qwen3.5-0.8B's `q8_0` blob,
-    over the committed replay `tests/services/ollama/fixtures/qwen.json` of the sealed set's 310 recordings
-    and infer's committed rows `tests/services/ollama/fixtures/qwenRows.json`, each under its pinned digest:
-    custody against the blob's digest, every prompt's token count against `prompt_eval_count`, the
-    bar per stratum, the shifted read and the exponent flip below the bar, every disagreement's
-    margin, and 25 clean and 24 flipped scenarios read again live to the committed rows;
-  - [`tests/services/ollama/large.test.ts`](../tests/services/ollama/large.test.ts): the 4B blob loaded in pieces
-    past `SHA256_LIMIT` bytes, its digest equal to `node:crypto`'s and the blob's name, its
-    architecture, and one prediction;
-  - [`tests/services/ollama/qwen4b.test.ts`](../tests/services/ollama/qwen4b.test.ts): on the 4B blob, over the
-    committed replay and rows of the `qwen4b` set, each under its pinned digest: custody, token
-    counts, the control subset read again live, the bar over the set, the shifted read and the
-    nibble swap below the bar, the exponent flip that passes, and every disagreement's margin;
-  - [`tests/services/ollama/decoders.test.ts`](../tests/services/ollama/decoders.test.ts): infer's decoders and
-    strict kernels against unquantized weights, on hand-built blocks, SmolLM2-135M-Instruct's three
-    compressed files, and the 4B file, with each planted fault failing in its place;
-  - [`tests/services/ollama/renders.test.ts`](../tests/services/ollama/renders.test.ts),
-    [`replies.test.ts`](../tests/services/ollama/replies.test.ts),
-    [`penalty.test.ts`](../tests/services/ollama/penalty.test.ts), and
-    [`images.test.ts`](../tests/services/ollama/images.test.ts): the Qwen3.5 renderer, parser, presence
-    penalty, and image path over committed replays of Ollama's sealed sets and infer's committed
-    rows, with each reading's controls, the pixel oracle among the image cases;
-  - [`tests/services/ollama/draft.test.ts`](../tests/services/ollama/draft.test.ts): infer's committed runs with the
-    drafter and without it on the 0.8B files, against each other and Ollama's tokens and daemon-log
-    counts, one pair run again live;
-  - [`tests/services/ollama/daemon.test.ts`](../tests/services/ollama/daemon.test.ts): the study's daemon, over the
-    real Ollama binary, creating a model with its projector, draft, renderer, and parser, a plain
-    source, and a file past 2 GiB, at their pinned digests.
+- [`tests/services/models`](../tests/services/models): the live Ollama-free model suite (`smoke`,
+  `import`, `reasoning`, `schema`, and `performance`) over pinned `SmolLM2-135M-Instruct` (`q8_0`,
+  `q4_K_M`, and safetensors checkpoint) and `Qwen3.5-0.8B` (`model.gguf`, `projector.gguf`, and
+  `draft.gguf`) files:
+  - [`tests/services/models/smoke.test.ts`](../tests/services/models/smoke.test.ts): `SmolLM2-135M-Instruct`
+    `q8_0` (`" Paris"` rank, strict KV-prefix extension/divergence, `createAgent` streaming and cap,
+    16-token golden), `SmolLM2-135M-Instruct` `q4_K_M` (16-token golden across `Q4_K`/`Q5_0`/`Q6_K`/`Q8_0`,
+    `createAgent` smoke, WebGPU `readPageGeneration` parity), `Qwen3.5-0.8B` `q8_0` (`createAgent`
+    turn, 7-prompt 248K tokenizer goldens, 16-token golden, `draft.gguf` greedy equality), and
+    `> 2 GiB` `absorbSHA256`/`finishSHA256` parity against `node:crypto`;
+  - [`tests/services/models/import.test.ts`](../tests/services/models/import.test.ts): `importBase`
+    and `importShards` over the pinned `SmolLM2-135M-Instruct` checkpoint and its
+    `tokenizer_config.json`, matching `INSTRUCT_BASE_DIGEST`;
+  - [`tests/services/models/reasoning.test.ts`](../tests/services/models/reasoning.test.ts): bounded
+    `think` limit/reserve cue forcing and unbounded control on `Qwen3.5-0.8B` `q8_0`;
+  - [`tests/services/models/schema.test.ts`](../tests/services/models/schema.test.ts): live
+    `InferProvider` `options.schema` grammar-constrained decoding on `SmolLM2-135M` and
+    `Qwen3.5-0.8B` (`248K` vocabulary) with unmasked invalid-JSON controls;
+  - [`tests/services/models/performance.test.ts`](../tests/services/models/performance.test.ts): CPU
+    and WebGPU speed, `BatchScheduler` `B=8`, `Backbone.prefixes`, backward step, and vision
+    encoder measurements against fixed `PERFORMANCE_CORPUS`.
+- Retired `service:ollama` suites (`tests/services/ollama/{ollama,daemon,recording,compressed,fidelity,qwen,qwen4b,renders,replies,penalty,decoders,harness,images,granite,large,judge,tokenizer}.test.ts`
+  and folded `backbone`, `provider`, `generation`, `draft`, `import` originals, archived at local
+  tag `archive/pre-service-trim-2026-12-29` / `3930d5e6`): historical readings recorded earlier in
+  this guide remain as prose citing that tag.
 - Retired `service:llamacpp` suite (`tests/services/llamacpp/template.test.ts` and
   `tests/services/llamacpp/lora.test.ts`, archived at local tag `archive/pre-service-trim-2026-12-29`
   / `3930d5e6`): its `llama-server.exe /apply-template` Qwen3.5-0.8B goldens across

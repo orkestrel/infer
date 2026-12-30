@@ -434,8 +434,8 @@ export function service(name: string, override?: UserConfig): UserConfig {
 	return mergeOverride(project, override)
 }
 
-export function serviceOllama(override?: UserConfig): UserConfig {
-	return service('ollama', override)
+export function serviceModels(override?: UserConfig): UserConfig {
+	return service('models', override)
 }
 
 // Run these @orkestrel/study proofs on demand with npm run test:studies;
@@ -544,7 +544,7 @@ export default defineConfig({
 			setupBrowser,
 			guides,
 			tree,
-			serviceOllama,
+			serviceModels,
 			studies,
 			distribution,
 			probe,

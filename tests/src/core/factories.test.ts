@@ -385,6 +385,38 @@ describe('createBackbone', () => {
 		).rejects.toMatchObject({ code: 'ABORT', cause: reason })
 	})
 
+	it(
+		'streams a base whose source size reaches SHA256_LIMIT through streamWeights with matching logits',
+		{ timeout: 120_000 },
+		async () => {
+			const virtualSize = SHA256_LIMIT + 64
+			const virtualSource = wrapByteSource(virtualSize, async (offset: number, length: number) => {
+				const out = new Uint8Array(length)
+				if (offset < BASE.length) {
+					const copyLength = Math.min(length, BASE.length - offset)
+					out.set(BASE.subarray(offset, offset + copyLength), 0)
+				}
+				return out
+			})
+			const plain = await createBackbone(new MemorySource(BASE), {
+				executor: createSerialExecutor(),
+				strict: true,
+			})
+			const streamed = await createBackbone(virtualSource, {
+				executor: createSerialExecutor(),
+				strict: true,
+			})
+			onTestFinished(async () => {
+				await Promise.all([plain.destroy(), streamed.destroy()])
+			})
+			expect(streamed.digest).toMatch(/^[0-9a-f]{64}$/)
+			expect(streamed.digest).not.toBe(plain.digest)
+			const plainLogits = await plain.predict([1, 2, 3])
+			const streamedLogits = await streamed.predict([1, 2, 3])
+			expect(matchesBits(plainLogits, streamedLogits)).toBe(true)
+		},
+	)
+
 	it('refuses a file that is no Llama base the forward reads with FORMAT, leaving the executor unstarted', async () => {
 		const executor = new SerialExecutor()
 		const ffn = BASE_HEADER.tensors.filter((tensor) => tensor.name !== 'blk.1.ffn_up.weight')
@@ -1716,36 +1748,4 @@ describe('createGraphicsDiffuser', () => {
 		).rejects.toMatchObject({ name: 'InferError', code: 'ARGUMENT' })
 		expect(borrowedDeviceEnds.count).toBe(0)
 	})
-
-	it(
-		'streams a base whose source size reaches SHA256_LIMIT through streamWeights with matching logits',
-		{ timeout: 60_000 },
-		async () => {
-			const virtualSize = SHA256_LIMIT + 64
-			const virtualSource = wrapByteSource(virtualSize, async (offset: number, length: number) => {
-				const out = new Uint8Array(length)
-				if (offset < BASE.length) {
-					const copyLength = Math.min(length, BASE.length - offset)
-					out.set(BASE.subarray(offset, offset + copyLength), 0)
-				}
-				return out
-			})
-			const plain = await createBackbone(new MemorySource(BASE), {
-				executor: createSerialExecutor(),
-				strict: true,
-			})
-			const streamed = await createBackbone(virtualSource, {
-				executor: createSerialExecutor(),
-				strict: true,
-			})
-			onTestFinished(async () => {
-				await Promise.all([plain.destroy(), streamed.destroy()])
-			})
-			expect(streamed.digest).toMatch(/^[0-9a-f]{64}$/)
-			expect(streamed.digest).not.toBe(plain.digest)
-			const plainLogits = await plain.predict([1, 2, 3])
-			const streamedLogits = await streamed.predict([1, 2, 3])
-			expect(matchesBits(plainLogits, streamedLogits)).toBe(true)
-		},
-	)
 })

@@ -30,14 +30,11 @@ import {
 	executePassCaseSteps,
 	FORWARD_CASES,
 	FORWARD_PREDICT_CASES,
-	measureCallMs,
 	openPassDevice,
 	readBrowserRoutingMatrix,
 	readCaseStatement,
 	readPageAdapter,
-	readPageAgreement,
 	readPageGeneration,
-	readPageKernels,
 	readServedBytes,
 	readServedCount,
 	recordDevice,
@@ -47,7 +44,7 @@ import {
 } from './setupBrowser.js'
 
 // The harness's page arms on tiny inputs in this unisolated page, so none starts Web Workers; the
-// page host's own proof, on an isolated page with 15 workers, is `tests/setupOllama.test.ts`.
+// page host's own proof, on an isolated page with 15 workers, is `tests/setupModels.test.ts`.
 describe('readPageAdapter', () => {
 	it('reads the page’s hardware adapter by vendor and architecture', async () => {
 		const adapter = requireValue(await readPageAdapter(), 'the page’s adapter')
@@ -70,25 +67,6 @@ describe('readServedBytes', () => {
 	})
 })
 
-describe('readPageAgreement', () => {
-	it('forces one scenario on the graphics half, one pick per position, and lists one with no ids as a harness fault', async () => {
-		const served = await commands.serve()
-		const reply = await readPageAgreement({
-			url: served.url,
-			limit: 32,
-			requests: [
-				{ id: 'one', tokens: [1, 2, 3], ids: [4, 5] },
-				{ id: 'none', tokens: [1] },
-			],
-		})
-		expect(reply.rows.harness).toStrictEqual(['none'])
-		expect(reply.rows.readings.map(([id, reading]) => [id, reading.picks.length])).toStrictEqual([
-			['one', 3],
-		])
-		expect(reply.adapter?.fallback).toBe(false)
-	})
-})
-
 describe('readPageGeneration', () => {
 	it('generates on the graphics half from a served base and times it', async () => {
 		const served = await commands.serve()
@@ -104,31 +82,6 @@ describe('readPageGeneration', () => {
 		expect(reply.tokens.length).toBeGreaterThan(0)
 		expect(reply.load).toBeGreaterThan(0)
 		expect(reply.adapter?.fallback).toBe(false)
-	})
-})
-
-describe('readPageKernels', () => {
-	it('times every format at each count on the CPU and the graphics device', async () => {
-		const reply = await readPageKernels({ counts: [1], repeats: 1 })
-		expect(reply.rows.map((row) => `${row.side} ${row.format}`)).toStrictEqual([
-			'cpu Q8_0',
-			'cpu F32',
-			'cpu Q5_0',
-			'cpu F32',
-			'cpu Q4_K',
-			'cpu F32',
-			'cpu Q6_K',
-			'cpu F32',
-			'graphics F32',
-			'graphics BF16',
-			'graphics Q8_0',
-			'graphics Q5_0',
-			'graphics Q4_K',
-			'graphics Q6_K',
-		])
-		expect(
-			reply.rows.every((row) => row.times.length === 1 && row.times.every(Number.isFinite)),
-		).toBe(true)
 	})
 })
 
@@ -456,20 +409,5 @@ describe('createAbortingSource and runBrowserRoutingMatrixCell', () => {
 		const cell = await runBrowserRoutingMatrixCell('clear', 'cold', new Uint8Array(128))
 		expect(cell.subject).toStrictEqual({ device: 'clear', cache: 'cold' })
 		expect(cell.observed['refusal']).toBe('clear')
-	})
-})
-
-describe('measureCallMs', () => {
-	it('batches calls when a single call falls below a quantized clock step', () => {
-		const state = { calls: 0 }
-		const elapsed = measureCallMs(
-			() => {
-				state.calls += 1
-			},
-			() => Math.floor(state.calls / 4) * 0.005,
-		)
-		expect(state.calls).toBeGreaterThanOrEqual(4)
-		expect(elapsed).toBeGreaterThan(0)
-		expect(Number.isFinite(elapsed)).toBe(true)
 	})
 })

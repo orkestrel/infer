@@ -68,7 +68,6 @@ describe('bounded reasoning on Qwen3.5-0.8B q8_0 over 15 Node workers', () => {
 		}
 	})
 
-	// The reserve leaves 128 of 256 tokens for the reasoning and the conclusion together.
 	it.each([
 		['limit', 64, 0],
 		['reserve', 128, 1],

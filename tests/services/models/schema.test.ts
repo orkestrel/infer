@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { readSchemaProof } from '../../setupOllama.js'
+import { readSchemaProof } from '../../setupModels.js'
 
 describe('InferProvider schema constraints', () => {
 	it.for<readonly [name: string, target: 'smollm2' | 'qwen35']>([

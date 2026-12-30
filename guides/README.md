@@ -6,7 +6,7 @@ A dual-axis index into this repository's guides, by concept and by directory.
 
 | Concept | Spec                   | Source                                                                                        | Tests                                                                                                                     |
 | ------- | ---------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| Infer   | [`infer.md`](infer.md) | [`src/core`](../src/core)<br>[`src/server`](../src/server)<br>[`src/browser`](../src/browser) | [`tests/src`](../tests/src)<br>[`tests/services/ollama`](../tests/services/ollama)<br>[`tests/studies`](../tests/studies) |
+| Infer   | [`infer.md`](infer.md) | [`src/core`](../src/core)<br>[`src/server`](../src/server)<br>[`src/browser`](../src/browser) | [`tests/src`](../tests/src)<br>[`tests/services/models`](../tests/services/models)<br>[`tests/studies`](../tests/studies) |
 
 ## By directory
 

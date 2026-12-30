@@ -361,6 +361,54 @@ export const QWEN35_PIN: ModelPin = Object.freeze({
 	digests: new Map([['model.gguf', QWEN35_DIGEST]]),
 })
 
+/** Holds the SHA-256 digest of `tmp/ref/qwen35/projector.gguf` (207,346,304 bytes). */
+export const QWEN35_PROJECTOR_DIGEST =
+	'5ba2eb9bf28c5b5ff7a705f07bd9269f0f2dbd6cb2b4c46d5f98ed8d15d18883'
+
+/** Pins `tmp/ref/qwen35/projector.gguf` for `service:models`. */
+export const QWEN35_PROJECTOR_PIN: ModelPin = Object.freeze({
+	name: 'qwen3.5:0.8b-q8_0-projector',
+	revision: `sha256-${QWEN35_PROJECTOR_DIGEST.slice(0, 12)}`,
+	root: QWEN35_ROOT,
+	files: Object.freeze(['projector.gguf']),
+	digests: new Map([['projector.gguf', QWEN35_PROJECTOR_DIGEST]]),
+})
+
+/** Holds the SHA-256 digest of `tmp/ref/qwen35/draft.gguf` (302,867,776 bytes). */
+export const QWEN35_DRAFT_DIGEST =
+	'b0108ebdcf5adea94899909c0cd6c12565f079f819991e68e464cb2e69a5d93d'
+
+/** Pins `tmp/ref/qwen35/draft.gguf` for `service:models`. */
+export const QWEN35_DRAFT_PIN: ModelPin = Object.freeze({
+	name: 'qwen3.5:0.8b-q8_0-draft',
+	revision: `sha256-${QWEN35_DRAFT_DIGEST.slice(0, 12)}`,
+	root: QWEN35_ROOT,
+	files: Object.freeze(['draft.gguf']),
+	digests: new Map([['draft.gguf', QWEN35_DRAFT_DIGEST]]),
+})
+
+/** Pins `tmp/ref/ollama-smollm2/135m-instruct-q8_0/model.gguf` for `service:models`. */
+export const SMOLLM2_Q8_PIN: ModelPin = Object.freeze({
+	name: 'smollm2:135m-instruct-q8_0',
+	revision: 'sha256-40f7094960b6',
+	root: join(OLLAMA_ROOT, '135m-instruct-q8_0'),
+	files: Object.freeze(['model.gguf']),
+	digests: new Map([
+		['model.gguf', '40f7094960b6ede829145d102ca79451b364b27d9d8694d4406e002024cff357'],
+	]),
+})
+
+/** Pins `tmp/ref/ollama-smollm2/135m-instruct-q4_K_M/model.gguf` for `service:models`. */
+export const SMOLLM2_Q4KM_PIN: ModelPin = Object.freeze({
+	name: 'smollm2:135m-instruct-q4_K_M',
+	revision: 'sha256-8030f0452853',
+	root: join(OLLAMA_ROOT, '135m-instruct-q4_K_M'),
+	files: Object.freeze(['model.gguf']),
+	digests: new Map([
+		['model.gguf', '8030f04528538d47bda434f6f0bdf3952c40a58123e4d5e755332f23731a8684'],
+	]),
+})
+
 /** Holds the share of a recorded speed below which a service reading fails, per the plan's § Design. */
 export const SPEED_FLOOR = 0.8
 

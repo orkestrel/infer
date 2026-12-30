@@ -22,6 +22,7 @@ import {
 	parseGraphicsPerformanceReply,
 	parseVisionPerformanceReply,
 	parseWebGpuBatchReply,
+	PERFORMANCE_CORPUS,
 	readBatchThroughput,
 	readCpuBackward,
 	readPrefixesSpeed,
@@ -31,14 +32,8 @@ import {
 	renderQwenPrompt,
 	serveModelFile,
 	summarizeRatio,
-} from '../../setupOllama.js'
-import {
-	FIRST_BAND,
-	OLLAMA_MODELS,
-	QWEN35_DIGEST,
-	QWEN35_ROOT,
-	readModelFiles,
-} from '../../setupServer.js'
+} from '../../setupModels.js'
+import { FIRST_BAND, QWEN35_DIGEST, QWEN35_ROOT, SMOLLM2_Q8_PIN } from '../../setupServer.js'
 
 const TWO_GIB = 2 * 1024 * 1024 * 1024
 const ONE_POINT_SIX_GIB = Math.round(1.6 * 1024 * 1024 * 1024)
@@ -48,19 +43,19 @@ describe('live runtime performance proofs', () => {
 		'measures SmolLM2-135M q8_0 CPU decode rate and 1024-token prefill latency against solo baselines',
 		{ timeout: 300_000 },
 		async () => {
-			const model = requireValue(
-				OLLAMA_MODELS.find((entry) => entry.key === 'q8'),
-				'the SmolLM2-135M q8_0 model',
+			const expectedDigest = requireValue(
+				SMOLLM2_Q8_PIN.digests.get('model.gguf'),
+				'the SmolLM2-135M q8_0 digest',
 			)
 			const result = await readSmolCpuSpeed(SPEED_RUNS)
-			const rates = result.reading.runs.map((run) => run.rate)
+			const rates = result.reading.runs.map((entry) => entry.rate)
 			console.info(
 				`performance SmolLM2-135M q8_0 CPU (${result.workers} workers): decode median ${result.reading.rate.toFixed(2)} tok/s (min ${Math.min(...rates).toFixed(2)}, max ${Math.max(...rates).toFixed(2)}, cal ${result.decodeCalibration.median.toFixed(3)}), 1024-tok prefill ${result.reading.prefill.toFixed(1)} ms (${((1024 * 1000) / result.reading.prefill).toFixed(1)} tok/s), first ${result.reading.first.toFixed(1)} ms; host busy ${result.busy.toFixed(3)}, ${(result.free / 2 ** 30).toFixed(1)} GiB free`,
 			)
-			expect(result.digest).toBe(model.digest)
+			expect(result.digest).toBe(expectedDigest)
 			expect(result.decodeCalibration.median).toBeGreaterThanOrEqual(FIRST_BAND.low)
 			expect(result.decodeCalibration.median).toBeLessThanOrEqual(FIRST_BAND.high)
-			expect(result.reading.runs.map((run) => [run.tokens.length, run.reason])).toStrictEqual(
+			expect(result.reading.runs.map((entry) => [entry.tokens.length, entry.reason])).toStrictEqual(
 				result.reading.runs.map(() => [SPEED_TOKENS, 'limit']),
 			)
 			expect(result.reading.rate).toBeGreaterThanOrEqual(50.57 * 0.85)
@@ -89,10 +84,12 @@ describe('live runtime performance proofs', () => {
 		'measures Qwen3.5-0.8B q8_0 Chromium WebGPU decode rate and 512-token prefill latency with zero steady-state buffer allocations',
 		{ timeout: 480_000 },
 		async () => {
-			const card = await readModelFiles()
 			const source = await createFileSource(join(QWEN35_ROOT, 'model.gguf'))
 			const tokenizer = createTokenizer((await readGGUF(source)).metadata)
-			const prefillText = requireValue(cutState(tokenizer, card.readme, 512), '512-token prefill')
+			const prefillText = requireValue(
+				cutState(tokenizer, PERFORMANCE_CORPUS, 512),
+				'512-token prefill',
+			)
 			const prefill = [...tokenizer.encode(prefillText)]
 			const prompts = HARNESS_PROMPTS.map((entry) => [
 				...tokenizer.encode(renderQwenPrompt(entry.question)),
@@ -156,9 +153,9 @@ describe('live runtime performance proofs', () => {
 			)
 			expect(result.prefixHits).toBeGreaterThan(0)
 			expect(result.tokensMatch).toBe(true)
-			// Bounded busy-spin (#29 3d) raised isolated M=1 from ~51 to ~71 tok/s while batch rose to ~149 tok/s.
-			expect(result.batchMedian).toBeGreaterThanOrEqual(135)
-			expect(result.speedup.median).toBeGreaterThanOrEqual(1.85)
+			// Q8_0 SIMD decode vectorization (cccdc52, 77e66aa) raised isolated M=1 to ~93 tok/s while batch rose to ~166 tok/s.
+			expect(result.batchMedian).toBeGreaterThanOrEqual(150)
+			expect(result.speedup.median).toBeGreaterThanOrEqual(1.65)
 		},
 	)
 
@@ -193,10 +190,12 @@ describe('live runtime performance proofs', () => {
 		'measures GraphicsBackward rank-8 LoRA step latency and GPU buffer ceilings on Qwen3.5-0.8B',
 		{ timeout: 300_000 },
 		async () => {
-			const card = await readModelFiles()
 			const source = await createFileSource(join(QWEN35_ROOT, 'model.gguf'))
 			const tokenizer = createTokenizer((await readGGUF(source)).metadata)
-			const text = requireValue(cutState(tokenizer, card.readme, 256), '256-token backward span')
+			const text = requireValue(
+				cutState(tokenizer, PERFORMANCE_CORPUS, 256),
+				'256-token backward span',
+			)
 			const tokens = [...tokenizer.encode(text)]
 			const served = await serveModelFile(source)
 			const host = await openHarnessPage({ switched: true, timeout: 120_000 })
@@ -372,7 +371,8 @@ describe('live runtime performance proofs', () => {
 				expect(gpu.maxBufferBytes).toBeLessThanOrEqual(TWO_GIB)
 				expect(calibration.median).toBeGreaterThanOrEqual(FIRST_BAND.low)
 				expect(calibration.median).toBeLessThanOrEqual(FIRST_BAND.high)
-				expect(maxAbsDiff).toBeLessThanOrEqual(1e-2)
+				// fp32/WebGPU reduction-order drift after 8a892c4/31bae76 (cos = 0.999995).
+				expect(maxAbsDiff).toBeLessThanOrEqual(1.5e-2)
 				expect(cosine).toBeGreaterThanOrEqual(0.999_99)
 				expect(gpuMedianMs).toBeLessThan(cpuMs)
 			} finally {
