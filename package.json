@@ -102,13 +102,13 @@
 		"@orkestrel/wgsl": "^0.0.16"
 	},
 	"devDependencies": {
-		"@microsoft/api-extractor": "^7.61.2",
+		"@microsoft/api-extractor": "^7.61.3",
 		"@orkestrel/browser": "^0.0.52",
 		"@orkestrel/guide": "^0.0.47",
 		"@orkestrel/ollama": "^0.0.61",
 		"@orkestrel/probe": "^0.0.43",
 		"@orkestrel/process": "^0.0.30",
-		"@orkestrel/scaffold": "^0.0.181",
+		"@orkestrel/scaffold": "^0.0.183",
 		"@orkestrel/study": "^0.0.49",
 		"@orkestrel/test": "^0.0.72",
 		"@types/node": "^26.6.12",
