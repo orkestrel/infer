@@ -2041,4 +2041,169 @@ describe('SchemaMask vocabulary index WeakMap cache and multi-mask isolation', (
 			expect(admittedVisible).toStrictEqual([0x5d])
 		}
 	})
+
+	it.each([
+		[0, 0],
+		[0, 1],
+		[0, 2],
+		[0, 3],
+		[0, 5],
+		[0, 32],
+		[1, 1],
+		[1, 2],
+		[1, 3],
+		[2, 2],
+		[2, 3],
+		[2, 5],
+		[3, 3],
+		[3, 5],
+	])(
+		'matches byte-by-byte advance for bounded string minLength=%i maxLength=%i and closing suffixes',
+		(minLength, maxLength) => {
+			const alphabet = buildByteTable()
+			const extras = [
+				'ab',
+				'abc',
+				'abcd',
+				'abcdef',
+				'abcdefgh',
+				'\\"',
+				'\\\\',
+				'\\n',
+				'\\t',
+				'\\u0041',
+				'a\\n',
+				'\\u0041b',
+				'\\u0041\\n',
+				'\\u',
+				'\\u1',
+				'\\u12',
+				'\\u123',
+				'a\\',
+				'ab\\u12',
+				'\\x',
+				'\\u12zz',
+				'é',
+				'aé',
+				'éa',
+				'éé',
+				'€',
+				'a€',
+				'€a',
+				'😀',
+				'a😀',
+				'😀a',
+				'😀😀',
+				'a"',
+				'ab"',
+				'é"',
+				'€"',
+				'😀"',
+				'a😀"',
+				'\\\\"',
+				'\\""',
+				'\\n"',
+				'\\u0041"',
+				'a\\"',
+				'",',
+				'"}',
+				'"]',
+				'a",',
+				'ab"}',
+				'abc"]',
+				'😀",',
+				'a😀"}',
+				'\\n",',
+				'\\u0041"}',
+				'""',
+				'"x',
+			].map((text) =>
+				Array.from(UTF8_ENCODER.encode(text), (byte) => alphabet[byte] ?? '').join(''),
+			)
+			const partialUtf8 = [
+				`${alphabet[0xe2] ?? ''}${alphabet[0x82] ?? ''}`,
+				`${alphabet[0xf0] ?? ''}${alphabet[0x9f] ?? ''}`,
+				`${alphabet[0xf0] ?? ''}${alphabet[0x9f] ?? ''}${alphabet[0x98] ?? ''}`,
+				`${alphabet[0x61] ?? ''}${alphabet[0xf0] ?? ''}`,
+				`${alphabet[0x61] ?? ''}${alphabet[0xc3] ?? ''}`,
+			]
+			const endId = alphabet.length + extras.length + partialUtf8.length
+			const tokens = [...alphabet, ...extras, ...partialUtf8, '<|end|>']
+			const tokenizer = new Tokenizer({
+				tokens,
+				types: tokens.map((_, id) => (id < endId ? TOKEN_TYPES.normal : TOKEN_TYPES.control)),
+				merges: [],
+				patterns: [],
+				end: endId,
+				ends: [endId],
+			})
+			const prefixes: ReadonlyArray<readonly number[]> = [
+				[],
+				[0x61],
+				[0x61, 0x62],
+				[0x61, 0x62, 0x63],
+				Array.from(UTF8_ENCODER.encode('😀')),
+				Array.from(UTF8_ENCODER.encode('é')),
+				[0x5c],
+				Array.from(UTF8_ENCODER.encode('\\u12')),
+				Array.from(UTF8_ENCODER.encode('\\u0041')),
+				[0xc3],
+				[0xf0],
+				[0xf0, 0x9f],
+			]
+			const vocabulary = tokens.length
+			const allIds = Array.from({ length: vocabulary }, (_, id) => id)
+			const logits = new Float32Array(vocabulary)
+			const bounded: SchemaDocument = { type: 'string', minLength, maxLength }
+			const schemas: readonly SchemaDocument[] = [
+				bounded,
+				{
+					type: 'object',
+					required: ['a'],
+					additionalProperties: false,
+					properties: { a: bounded, b: { type: 'string' } },
+				},
+				{
+					type: 'array',
+					items: bounded,
+					minItems: 1,
+					maxItems: 2,
+				},
+			]
+			for (const schema of schemas) {
+				const mask = createSchemaMask({
+					grammar: compileSchemaGrammar(schema),
+					tokenizer,
+					vocabulary,
+				})
+				const openPrefix =
+					schema.type === 'object' ? '{"a":"' : schema.type === 'array' ? '["' : '"'
+				const baseState = Array.from(UTF8_ENCODER.encode(openPrefix)).reduce(
+					(current, byte) => mask.advance(current, byte),
+					mask.clear(),
+				)
+				const reachableStates = prefixes
+					.map((suffix) =>
+						suffix.reduce<ReturnType<SchemaMask['clear']> | undefined>((current, byte) => {
+							const next =
+								current === undefined ? undefined : attempt(() => mask.advance(current, byte))
+							return next !== undefined && next.success ? next.value : undefined
+						}, baseState),
+					)
+					.filter((entry): entry is ReturnType<SchemaMask['clear']> => entry !== undefined)
+				for (const state of reachableStates) {
+					const bitset = requireValue(mask.bitset(state, vocabulary))
+					logits.fill(0)
+					mask.mask(state, logits)
+					const expectedIds = allIds.filter((id) => attempt(() => mask.advance(state, id)).success)
+					const bitsetIds = allIds.filter(
+						(id) => ((bitset[id >>> 5] ?? 0) & (1 << (id & 31))) !== 0,
+					)
+					const logitIds = allIds.filter((id) => logits[id] !== Number.NEGATIVE_INFINITY)
+					expect(bitsetIds).toStrictEqual(expectedIds)
+					expect(logitIds).toStrictEqual(expectedIds)
+				}
+			}
+		},
+	)
 })

@@ -92,6 +92,11 @@ export class SchemaMask implements SchemaMaskInterface {
 					string,
 					{
 						readonly interiorBits: Uint32Array<ArrayBuffer>
+						readonly interiorByUnits: ReadonlyArray<{
+							readonly units: number
+							readonly ids: readonly number[]
+						}>
+						readonly boundedInteriorCache: Map<number, Uint32Array<ArrayBuffer>>
 						readonly freeStringBits: Uint32Array<ArrayBuffer>
 						readonly emptySuffixClosing: ReadonlyArray<{
 							readonly prefixChars: number
@@ -160,6 +165,11 @@ export class SchemaMask implements SchemaMaskInterface {
 		string,
 		{
 			readonly interiorBits: Uint32Array<ArrayBuffer>
+			readonly interiorByUnits: ReadonlyArray<{
+				readonly units: number
+				readonly ids: readonly number[]
+			}>
+			readonly boundedInteriorCache: Map<number, Uint32Array<ArrayBuffer>>
 			readonly freeStringBits: Uint32Array<ArrayBuffer>
 			readonly emptySuffixClosing: ReadonlyArray<{
 				readonly prefixChars: number
@@ -606,9 +616,7 @@ export class SchemaMask implements SchemaMaskInterface {
 				stringIndex !== undefined &&
 				top.phase === 'string' &&
 				top.escape === 0 &&
-				top.pending === 0 &&
-				(top.max === undefined ||
-					(stringIndex.maxStringUnits > 0 && top.max - top.length >= stringIndex.maxStringUnits))
+				top.pending === 0
 			) {
 				stringThreads.push(thread)
 			} else if (
@@ -647,6 +655,11 @@ export class SchemaMask implements SchemaMaskInterface {
 	// Lazily classifies sorted pieces once per (tokenizer, vocabulary) for primitive string and openKey fast paths.
 	#resolveStringIndex(): {
 		readonly interiorBits: Uint32Array<ArrayBuffer>
+		readonly interiorByUnits: ReadonlyArray<{
+			readonly units: number
+			readonly ids: readonly number[]
+		}>
+		readonly boundedInteriorCache: Map<number, Uint32Array<ArrayBuffer>>
 		readonly freeStringBits: Uint32Array<ArrayBuffer>
 		readonly emptySuffixClosing: ReadonlyArray<{
 			readonly prefixChars: number
@@ -674,6 +687,8 @@ export class SchemaMask implements SchemaMaskInterface {
 		if (cached !== undefined) return cached
 		const wordCount = Math.ceil(this.#vocabulary / 32)
 		const interiorBits = new Uint32Array(wordCount)
+		const interiorByUnitsMap = new Map<number, number[]>()
+		const boundedInteriorCache = new Map<number, Uint32Array<ArrayBuffer>>()
 		const freeStringBits = new Uint32Array(wordCount)
 		const emptyByChars = new Map<number, number[]>()
 		const suffixMap = new Map<
@@ -693,6 +708,12 @@ export class SchemaMask implements SchemaMaskInterface {
 				if (cls.units > bounds.maxUnits) bounds.maxUnits = cls.units
 				this.#setTokenBits(interiorBits, entry.ids)
 				this.#setTokenBits(freeStringBits, entry.ids)
+				const bucket = interiorByUnitsMap.get(cls.units)
+				if (bucket === undefined) {
+					interiorByUnitsMap.set(cls.units, [...entry.ids])
+				} else {
+					for (const id of entry.ids) bucket.push(id)
+				}
 				continue
 			}
 			if (cls.prefixChars > bounds.maxUnits) bounds.maxUnits = cls.prefixChars
@@ -730,6 +751,11 @@ export class SchemaMask implements SchemaMaskInterface {
 				for (const id of entry.ids) bucket.push(id)
 			}
 		}
+		const interiorByUnits = Object.freeze(
+			Array.from(interiorByUnitsMap.entries())
+				.sort(([left], [right]) => left - right)
+				.map(([units, ids]) => Object.freeze({ units, ids: Object.freeze(ids) })),
+		)
 		const emptySuffixClosing = Object.freeze(
 			Array.from(emptyByChars.entries()).map(([prefixChars, ids]) =>
 				Object.freeze({ prefixChars, ids: Object.freeze(ids) }),
@@ -753,6 +779,8 @@ export class SchemaMask implements SchemaMaskInterface {
 		const frozenClosingPieces = Object.freeze(closingPieces)
 		const built = Object.freeze({
 			interiorBits,
+			interiorByUnits,
+			boundedInteriorCache,
 			freeStringBits,
 			emptySuffixClosing,
 			closingSuffixes,
@@ -767,12 +795,39 @@ export class SchemaMask implements SchemaMaskInterface {
 		return built
 	}
 
+	// Lazily builds and caches the cumulative interior-token bitset admitting pieces with units <= remaining.
+	#resolveBoundedInteriorBits(
+		stringIndex: {
+			readonly interiorByUnits: ReadonlyArray<{
+				readonly units: number
+				readonly ids: readonly number[]
+			}>
+			readonly boundedInteriorCache: Map<number, Uint32Array<ArrayBuffer>>
+		},
+		remaining: number,
+	): Uint32Array<ArrayBuffer> {
+		const cached = stringIndex.boundedInteriorCache.get(remaining)
+		if (cached !== undefined) return cached
+		const bits = new Uint32Array(Math.ceil(this.#vocabulary / 32))
+		for (const group of stringIndex.interiorByUnits) {
+			if (group.units > remaining) break
+			this.#setTokenBits(bits, group.ids)
+		}
+		stringIndex.boundedInteriorCache.set(remaining, bits)
+		return bits
+	}
+
 	// ORs cached interior/quote bits and steps unique closing suffixes for a string thread without scanning interior tokens.
 	#applyStringThreadBitmask(
 		words: Uint32Array,
 		thread: MaskThread,
 		stringIndex: {
 			readonly interiorBits: Uint32Array<ArrayBuffer>
+			readonly interiorByUnits: ReadonlyArray<{
+				readonly units: number
+				readonly ids: readonly number[]
+			}>
+			readonly boundedInteriorCache: Map<number, Uint32Array<ArrayBuffer>>
 			readonly freeStringBits: Uint32Array<ArrayBuffer>
 			readonly emptySuffixClosing: ReadonlyArray<{
 				readonly prefixChars: number
@@ -788,17 +843,24 @@ export class SchemaMask implements SchemaMaskInterface {
 			}>
 			readonly closingSuffixLcp: Uint32Array<ArrayBuffer>
 			readonly closingSuffixByteEnd: Uint32Array<ArrayBuffer>
+			readonly maxStringUnits: number
 		},
 	): void {
 		const top = thread.frames[thread.frames.length - 1]
 		if (top === undefined || top.phase !== 'string') return
 		const needed = Math.max(0, top.min - top.length)
-		if (needed === 0) {
+		const remaining = top.max === undefined ? Number.POSITIVE_INFINITY : top.max - top.length
+		if (remaining < 0) return
+		if (needed === 0 && remaining >= stringIndex.maxStringUnits) {
 			this.#orWords(words, stringIndex.freeStringBits)
 		} else {
-			this.#orWords(words, stringIndex.interiorBits)
+			if (remaining >= stringIndex.maxStringUnits) {
+				this.#orWords(words, stringIndex.interiorBits)
+			} else if (remaining > 0) {
+				this.#orWords(words, this.#resolveBoundedInteriorBits(stringIndex, remaining))
+			}
 			for (const group of stringIndex.emptySuffixClosing) {
-				if (group.prefixChars >= needed) {
+				if (group.prefixChars >= needed && group.prefixChars <= remaining) {
 					this.#setTokenBits(words, group.ids)
 				}
 			}
@@ -839,11 +901,11 @@ export class SchemaMask implements SchemaMaskInterface {
 			}
 			cursor.valid = bytes.length
 			cursor.fail = Number.POSITIVE_INFINITY
-			if (needed === 0) {
+			if (needed === 0 && remaining >= stringIndex.maxStringUnits) {
 				this.#setTokenBits(words, entry.allIds)
 			} else {
 				for (const group of entry.byChars) {
-					if (group.prefixChars >= needed) {
+					if (group.prefixChars >= needed && group.prefixChars <= remaining) {
 						this.#setTokenBits(words, group.ids)
 					}
 				}
