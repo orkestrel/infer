@@ -24137,3 +24137,94 @@ export function createDestroyOrderPort(
 		close: () => undefined,
 	}
 }
+
+function createThrowingTokenizer(
+	tokenizer: TokenizerInterface,
+	encodeThrows: unknown,
+): TokenizerInterface {
+	return {
+		...tokenizer,
+		span: tokenizer.span,
+		encode: () => {
+			throw encodeThrows
+		},
+		decode: (tokens: readonly number[]) => tokenizer.decode(tokens),
+		bytes: (id: number) => tokenizer.bytes(id),
+	}
+}
+
+/**
+ * Wraps a real `BackboneInterface` with optional call counting, post-embed adapter drift, or
+ * coordinate mutation so `InferEmbedder` tests prove post-`await` drift checks and hygiene
+ * without mocks.
+ */
+export function createEmbedBackboneLens(
+	backbone: BackboneInterface,
+	options?: {
+		readonly calls?: { count: number }
+		readonly adaptAfter?: AdapterInterface
+		readonly fault?: 'negativeZero' | 'nan' | 'infinity' | 'short'
+		readonly throwError?: unknown
+		readonly encodeThrows?: unknown
+	},
+): BackboneInterface {
+	const tokenizer =
+		options?.encodeThrows === undefined
+			? backbone.tokenizer
+			: createThrowingTokenizer(backbone.tokenizer, options.encodeThrows)
+	return {
+		get architecture() {
+			return backbone.architecture
+		},
+		get digest() {
+			return backbone.digest
+		},
+		get tokenizer() {
+			return tokenizer
+		},
+		get strict() {
+			return backbone.strict
+		},
+		get limit() {
+			return backbone.limit
+		},
+		get adapter() {
+			return backbone.adapter
+		},
+		get patch() {
+			return backbone.patch
+		},
+		async embed(tokens: readonly number[], depth: number, signal?: AbortSignal) {
+			if (options?.calls !== undefined) options.calls.count += 1
+			if (options?.throwError !== undefined) throw options.throwError
+			const feature = await backbone.embed(tokens, depth, signal)
+			if (options?.adaptAfter !== undefined) await backbone.adapt?.(options.adaptAfter)
+			if (options?.fault === 'negativeZero') {
+				const copy = new Float32Array(feature)
+				copy[0] = -0
+				return copy
+			}
+			if (options?.fault === 'nan') {
+				const copy = new Float32Array(feature)
+				copy[0] = Number.NaN
+				return copy
+			}
+			if (options?.fault === 'infinity') {
+				const copy = new Float32Array(feature)
+				copy[0] = Number.POSITIVE_INFINITY
+				return copy
+			}
+			if (options?.fault === 'short') {
+				return feature.subarray(0, Math.max(0, feature.length - 1))
+			}
+			return feature
+		},
+		predict: (sequence, signal) => backbone.predict(sequence, signal),
+		generate: (sequence, generationOptions) => backbone.generate(sequence, generationOptions),
+		adapt: (adapter, adaptOptions) =>
+			backbone.adapt === undefined ? Promise.resolve() : backbone.adapt(adapter, adaptOptions),
+		section: (patch, sectionOptions) =>
+			backbone.section === undefined ? Promise.resolve() : backbone.section(patch, sectionOptions),
+		destroy: () => backbone.destroy(),
+	}
+}

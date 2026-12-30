@@ -5162,6 +5162,18 @@ export interface InferJudgeOptions {
 }
 
 /**
+ * Configures construction of an `InferEmbedder` over a `BackboneInterface` or `BackbonePool`.
+ */
+export interface InferEmbedderOptions {
+	/** Loaded backbone or `BackbonePool` (leased FIFO per `embed` call). */
+	readonly backbone: BackboneInterface
+	/** Decoder block depth (`1..backbone.architecture.layers`). Defaults to `backbone.architecture.layers`. */
+	readonly depth?: number
+	/** Optional logical model id stamped onto `EmbedderModel.id` (defaults to `backbone.digest`). */
+	readonly id?: string
+}
+
+/**
  * Configures a sampler: temperature, top-k/top-p/min-p cuts, presence/frequency/repetition
  * penalties and window, token-id logit bias, and seed.
  *

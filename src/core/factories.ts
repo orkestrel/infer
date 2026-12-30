@@ -1,6 +1,7 @@
 import type { EmitterErrorHandler, EmitterHooks } from '@orkestrel/emitter'
 import type { OptionFieldsFor } from '@orkestrel/contract'
 import type { JudgeInterface } from '@orkestrel/agent'
+import type { EmbedderInterface } from '@orkestrel/vector'
 import type { TimeoutInterface } from '@orkestrel/timeout'
 import type {
 	AdapterInput,
@@ -52,6 +53,7 @@ import type {
 	SpeculatorOptions,
 	KernelBackwardOptions,
 	KernelForwardOptions,
+	InferEmbedderOptions,
 	InferJudgeOptions,
 	InferProviderInterface,
 	InferProviderOptions,
@@ -219,6 +221,7 @@ import { ForwardWorker } from './forwards/ForwardWorker.js'
 import { GraphicsForward } from './forwards/GraphicsForward.js'
 import { KernelForward } from './forwards/KernelForward.js'
 import { Head } from './heads/Head.js'
+import { InferEmbedder } from './embedders/InferEmbedder.js'
 import { InferJudge } from './judges/InferJudge.js'
 import { SchemaMask } from './masks/SchemaMask.js'
 import { SpanMask } from './masks/SpanMask.js'
@@ -1492,6 +1495,23 @@ export function createSampler(options?: SamplerOptions): SamplerInterface {
  */
 export function createInferJudge(options: InferJudgeOptions): JudgeInterface {
 	return new InferJudge(options)
+}
+
+/**
+ * Creates an infer embedder over a backbone or `BackbonePool`, behind `EmbedderInterface`.
+ *
+ * @param options - The backbone, optional block depth, and optional logical model id
+ * @returns The embedder
+ *
+ * @example
+ * ```ts
+ * const embedder = createInferEmbedder({ backbone })
+ * const [vector] = await embedder.embed(['Refund my order'])
+ * vector?.length === backbone.architecture.dimension // true
+ * ```
+ */
+export function createInferEmbedder(options: InferEmbedderOptions): EmbedderInterface<string> {
+	return new InferEmbedder(options)
 }
 
 /**

@@ -51012,3 +51012,29 @@ export function scanRepetition(text: string): RepetitionFinding | undefined {
 	}
 	return undefined
 }
+
+/**
+ * Renders the canonical synchronous immutable revision string across all five hidden-state coordinates.
+ *
+ * @remarks
+ * Encodes the base digest, block depth, strictness mode, active non-zero-scale LoRA adapter
+ * digest and scale, and active section patch digest without hashing.
+ *
+ * @param backbone - Loaded backbone or `BackbonePool` snapshot
+ * @param depth - Decoder block depth read by the embedder
+ * @returns The canonical revision string
+ *
+ * @example
+ * ```ts
+ * renderInferEmbedRevision(backbone, backbone.architecture.layers)
+ * ```
+ */
+export function renderInferEmbedRevision(backbone: BackboneInterface, depth: number): string {
+	const { adapter, patch } = backbone
+	const adapterPart =
+		adapter !== undefined && adapter.scale !== 0
+			? `:adapter=${adapter.digest}@${String(adapter.scale)}`
+			: ''
+	const patchPart = patch !== undefined ? `:patch=${patch.digest}` : ''
+	return `v1:base=${backbone.digest}:depth=${String(depth)}:strict=${String(backbone.strict)}${adapterPart}${patchPart}`
+}

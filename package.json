@@ -99,6 +99,7 @@
 		"@orkestrel/server": "^0.0.40",
 		"@orkestrel/template": "^0.0.31",
 		"@orkestrel/timeout": "^0.0.27",
+		"@orkestrel/vector": "^0.0.1",
 		"@orkestrel/wgsl": "^0.0.16"
 	},
 	"devDependencies": {

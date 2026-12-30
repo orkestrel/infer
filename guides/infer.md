@@ -2208,6 +2208,7 @@ from [`types.ts`](../src/core/types.ts):
 | `HeadOptions`             | interface | `{ digest, record, weights, strict }`                                                                                                                                                                                                         | Configures a head: its file's digest, its record, its weights, and its softmax mode.                                                                                                                                                   |
 | `HeadInput`               | interface | `{ backbone, signal? }`                                                                                                                                                                                                                       | Carries what `createHead` binds a head file with: the backbone it was fitted on, and the read's signal.                                                                                                                                |
 | `InferJudgeOptions`       | interface | `{ id?, name?, backbone, heads?, readout? }`                                                                                                                                                                                                  | Configures an infer judge: its identity, the backbone it embeds or scores states with, the heads that answer its questions, and optional constrained-choice log-likelihood `readout` fallback.                                         |
+| `InferEmbedderOptions`    | interface | `{ backbone, depth?, id? }`                                                                                                                                                                                                                   | Configures construction of an `InferEmbedder` over a `BackboneInterface` or `BackbonePool`.                                                                                                                                            |
 
 ### Generation, chat-template, and provider types
 
@@ -2519,6 +2520,7 @@ The implementing classes and the factories that create them, from
 | `createGraphicsDrafter` | function | `(source: ByteSourceInterface, input: GraphicsDrafterInput) => Promise<DrafterInterface>` | Creates a WebGPU speculative drafter by reading a draft file into a memory of its own, bound to the backbone it proposes for, borrowing `input.device` when supplied or acquiring a WebGPU device, and uploading its repacked weights.                                       |
 | `Head`                  | class    | `new (options: HeadOptions) => HeadInterface`                                             | Turns a backbone feature into a calibrated distribution over a head's labels.                                                                                                                                                                                                |
 | `InferJudge`            | class    | `new (options: InferJudgeOptions) => JudgeInterface`                                      | Answers typed questions about a state with a frozen backbone and the heads fitted on its features.                                                                                                                                                                           |
+| `InferEmbedder`         | class    | `new (options: InferEmbedderOptions) => EmbedderInterface<string>`                        | Produces unnormalized float32 embeddings from a frozen backbone or `BackbonePool`.                                                                                                                                                                                           |
 | `createTokenizer`       | function | `(metadata: ReadonlyMap<string, GGUFValue>) => Tokenizer`                                 | Creates the tokenizer a GGUF base file's `tokenizer.ggml.*` metadata defines.                                                                                                                                                                                                |
 | `createSerialExecutor`  | function | `() => ExecutorInterface`                                                                 | Creates an executor that runs the forward's kernels on the calling thread alone.                                                                                                                                                                                             |
 | `createThreadExecutor`  | function | `(host: ThreadHostInterface) => ExecutorInterface`                                        | Creates an executor that runs the forward's kernels across a thread host's workers, and owns that host.                                                                                                                                                                      |
@@ -2529,6 +2531,7 @@ The implementing classes and the factories that create them, from
 | `createHead`            | function | `(source: ByteSourceInterface, input: HeadInput) => Promise<HeadInterface>`               | Creates a head by reading a head file and binding it to the backbone it was fitted on.                                                                                                                                                                                       |
 | `createHTTPSource`      | function | `(url: string \| URL, input?: HTTPSourceInput) => Promise<HTTPSource>`                    | Creates a byte source over a file at a URL, reading its size from a one-byte range request.                                                                                                                                                                                  |
 | `createInferJudge`      | function | `(options: InferJudgeOptions) => JudgeInterface`                                          | Creates an infer judge over a backbone and its heads, behind `JudgeInterface`.                                                                                                                                                                                               |
+| `createInferEmbedder`   | function | `(options: InferEmbedderOptions) => EmbedderInterface<string>`                            | Creates an infer embedder over a backbone or `BackbonePool`, behind `EmbedderInterface`.                                                                                                                                                                                     |
 | `compileKernel`         | function | `(strict: boolean, shared: boolean) => WebAssembly.Module \| undefined`                   | Compiles the kernel module for one mode and one memory sharing, or returns undefined where the host refuses its bytes.                                                                                                                                                       |
 | `Sampler`               | class    | `new (options?: SamplerOptions) => SamplerInterface`                                      | Draws the next token id from next-token logits through llama.cpp's chain of recent-token penalties, token bias, top-k, top-p, min-p, temperature, and draw, repeatably under its seed.                                                                                       |
 | `createSampler`         | function | `(options?: SamplerOptions) => SamplerInterface`                                          | Creates a sampler that draws token ids from next-token logits under its options.                                                                                                                                                                                             |
@@ -2626,6 +2629,7 @@ The head record's prefix, the digest pattern, and the judge's defaults, from
 | `SHA256_PIECE`       | const | `number`            | Holds the most bytes `digestBytes` absorbs between two yields to the event loop on its `updateSHA256` path.                                                                          |
 | `SHA256_BLOCKS`      | const | `1024`              | Holds the most 64-byte blocks `updateSHA256` hands one `compressSHA256` call, so the call's message schedule stays at 256 KiB.                                                       |
 | `BACKBONE_LIMIT`     | const | `128`               | Holds the most state tokens one backbone `embed` admits when its options name no `limit`.                                                                                            |
+| `INFER_EMBED_NAME`   | const | `"infer"`           | Holds the provider name an infer embedder stamps onto its model identity.                                                                                                            |
 | `INFER_JUDGE_NAME`   | const | `"infer"`           | Holds the display name an infer judge takes when its options name none.                                                                                                              |
 | `INFER_MODEL_PREFIX` | const | `"infer:"`          | Holds the text that opens every infer judge's `model`, before the base digest and the head digests.                                                                                  |
 
@@ -3630,18 +3634,19 @@ The share arithmetic, the count, thread, and lifecycle checks, and the cooperati
 The request admission, the question signature, and the answer projection, from
 [`helpers.ts`](../src/core/helpers.ts):
 
-| Name                | Kind     | Signature                                                                                                                         | Summary                                                                                                                                                         |
-| ------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `computeSignature`  | function | `(question: JudgeQuestion) => Promise<Digest>`                                                                                    | Computes a judge question's signature: the SHA-256 digest of its canonical content's UTF-8 bytes.                                                               |
-| `renderQuestion`    | function | `(question: JudgeQuestion) => string`                                                                                             | Renders a judge question's canonical content: the text whose digest is its signature.                                                                           |
-| `digestBytes`       | function | `(bytes: Uint8Array<ArrayBuffer>) => Promise<Digest>`                                                                             | Computes the SHA-256 digest of bytes, as lowercase hexadecimal.                                                                                                 |
-| `absorbSHA256`      | function | `(state: SHA256State, bytes: Uint8Array) => Promise<SHA256State>`                                                                 | Absorbs bytes into a SHA-256 computation as `updateSHA256` does, in pieces of `SHA256_PIECE` bytes, yielding to the event loop through `yieldTurn` before each. |
-| `compressSHA256`    | function | `(words: readonly number[], bytes: Uint8Array, start: number, blocks: number) => readonly number[]`                               | Compresses whole 64-byte blocks into SHA-256's eight chaining words, as FIPS 180-4 § 6.2.2 states.                                                              |
-| `updateSHA256`      | function | `(state: SHA256State, bytes: Uint8Array) => SHA256State`                                                                          | Absorbs bytes into a SHA-256 computation and returns the state after them.                                                                                      |
-| `finishSHA256`      | function | `(state: SHA256State) => Digest`                                                                                                  | Finishes a SHA-256 computation: pads its buffered bytes with the message length, as FIPS 180-4 § 5.1.1 states, and returns the digest as lowercase hexadecimal. |
-| `admitJudgeRequest` | function | `(request: JudgeRequest) => readonly [ state: string, questions: ReadonlyArray<readonly [id: string, question: JudgeQuestion]> ]` | Admits a judge request before inference: its state as the text a tokenizer reads, and owned copies of its questions in key order.                               |
-| `matchesHeadLabels` | function | `(question: JudgeQuestion, labels: readonly string[]) => boolean`                                                                 | Checks whether a head's labels are exactly a judge question's candidate keys, in any order.                                                                     |
-| `buildHeadAnswer`   | function | `(question: JudgeQuestion, labels: readonly string[], probabilities: readonly number[]) => JudgeAnswer`                           | Builds a judge answer from a head's distribution over its labels.                                                                                               |
+| Name                       | Kind     | Signature                                                                                                                         | Summary                                                                                                                                                         |
+| -------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `computeSignature`         | function | `(question: JudgeQuestion) => Promise<Digest>`                                                                                    | Computes a judge question's signature: the SHA-256 digest of its canonical content's UTF-8 bytes.                                                               |
+| `renderQuestion`           | function | `(question: JudgeQuestion) => string`                                                                                             | Renders a judge question's canonical content: the text whose digest is its signature.                                                                           |
+| `digestBytes`              | function | `(bytes: Uint8Array<ArrayBuffer>) => Promise<Digest>`                                                                             | Computes the SHA-256 digest of bytes, as lowercase hexadecimal.                                                                                                 |
+| `absorbSHA256`             | function | `(state: SHA256State, bytes: Uint8Array) => Promise<SHA256State>`                                                                 | Absorbs bytes into a SHA-256 computation as `updateSHA256` does, in pieces of `SHA256_PIECE` bytes, yielding to the event loop through `yieldTurn` before each. |
+| `compressSHA256`           | function | `(words: readonly number[], bytes: Uint8Array, start: number, blocks: number) => readonly number[]`                               | Compresses whole 64-byte blocks into SHA-256's eight chaining words, as FIPS 180-4 § 6.2.2 states.                                                              |
+| `updateSHA256`             | function | `(state: SHA256State, bytes: Uint8Array) => SHA256State`                                                                          | Absorbs bytes into a SHA-256 computation and returns the state after them.                                                                                      |
+| `finishSHA256`             | function | `(state: SHA256State) => Digest`                                                                                                  | Finishes a SHA-256 computation: pads its buffered bytes with the message length, as FIPS 180-4 § 5.1.1 states, and returns the digest as lowercase hexadecimal. |
+| `admitJudgeRequest`        | function | `(request: JudgeRequest) => readonly [ state: string, questions: ReadonlyArray<readonly [id: string, question: JudgeQuestion]> ]` | Admits a judge request before inference: its state as the text a tokenizer reads, and owned copies of its questions in key order.                               |
+| `matchesHeadLabels`        | function | `(question: JudgeQuestion, labels: readonly string[]) => boolean`                                                                 | Checks whether a head's labels are exactly a judge question's candidate keys, in any order.                                                                     |
+| `buildHeadAnswer`          | function | `(question: JudgeQuestion, labels: readonly string[], probabilities: readonly number[]) => JudgeAnswer`                           | Builds a judge answer from a head's distribution over its labels.                                                                                               |
+| `renderInferEmbedRevision` | function | `(backbone: BackboneInterface, depth: number) => string`                                                                          | Renders the canonical synchronous immutable revision string across all five hidden-state coordinates.                                                           |
 
 ### Generation helpers
 
@@ -5835,6 +5840,37 @@ await cpu.batch({ spans, check })
 | Method | Returns                | Summary                                                                            |
 | ------ | ---------------------- | ---------------------------------------------------------------------------------- |
 | `ask`  | `Promise<JudgeResult>` | Asks every question of the request about its state and returns the merged answers. |
+
+#### `InferEmbedder`
+
+| Method  | Returns                            | Summary                                                                |
+| ------- | ---------------------------------- | ---------------------------------------------------------------------- |
+| `embed` | `Promise<readonly Float32Array[]>` | Embeds ordered strings into fresh unnormalized `Float32Array` vectors. |
+
+```ts
+import {
+	createBackbone,
+	createInferEmbedder,
+	createSerialExecutor,
+	MemorySource,
+	renderInferEmbedRevision,
+} from '@orkestrel/infer'
+
+declare const bytes: Uint8Array<ArrayBuffer>
+const backbone = await createBackbone(new MemorySource(bytes), {
+	executor: createSerialExecutor(),
+	strict: true,
+})
+try {
+	const revision = renderInferEmbedRevision(backbone, backbone.architecture.layers)
+	const embedder = createInferEmbedder({ backbone })
+	const [vector] = await embedder.embed(['Refund my order'])
+	revision.startsWith(`v1:base=${backbone.digest}:`) // true
+	vector?.length === backbone.architecture.dimension // true
+} finally {
+	await backbone.destroy()
+}
+```
 
 #### `AdapterManagerInterface`
 

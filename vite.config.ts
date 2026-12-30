@@ -36,6 +36,7 @@ const optimizeDeps = {
 		'@orkestrel/server',
 		'@orkestrel/template',
 		'@orkestrel/timeout',
+		'@orkestrel/vector',
 		'@orkestrel/wgsl',
 		'@orkestrel/image/browser',
 		'@orkestrel/pdf/browser',

@@ -3083,6 +3083,16 @@ export const HEAD_TENSORS = Object.freeze({
 } as const)
 
 /**
+ * Holds the provider name an infer embedder stamps onto its model identity.
+ *
+ * @example
+ * ```ts
+ * INFER_EMBED_NAME // 'infer'
+ * ```
+ */
+export const INFER_EMBED_NAME = 'infer'
+
+/**
  * Holds the display name an infer judge takes when its options name none.
  *
  * @example
