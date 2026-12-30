@@ -13,6 +13,7 @@ import type {
 	ForwardPort,
 	ForwardSetup,
 	RotaryPosition,
+	SchemaMaskState,
 } from '@src/core'
 import type { Message, ProviderDelta, ProviderRequest } from '@orkestrel/agent'
 import type { ThreadBackwardInput, ThreadForwardInput } from '@src/server'
@@ -48,6 +49,7 @@ import {
 	Backbone,
 	BackbonePool,
 	buildByteTable,
+	compileSchemaGrammar,
 	computeCachePageBytes,
 	computeCacheRowBytes,
 	computeDeltaStateSizes,
@@ -60,6 +62,7 @@ import {
 	createKernelForward,
 	createInferProvider,
 	createQwen35Format,
+	createSchemaMask,
 	createSerialExecutor,
 	createThreadExecutor,
 	isInferError,
@@ -70,6 +73,7 @@ import {
 	Qwen35Parser,
 	TOKEN_TYPES,
 	Tokenizer,
+	UTF8_ENCODER,
 } from '@src/core'
 import {
 	createNodeThreadHost,
@@ -2849,5 +2853,801 @@ export function collectProseMaskMatrixCases(): readonly MatrixCase[] {
 			})
 		}
 	}
+	return Object.freeze(cases)
+}
+
+/** Lists all frame phase classes verified against `tests/fixtures/matrices/schemaMaskString.md`. */
+export const SCHEMA_MASK_STRING_PHASES: readonly MatrixValue[] = Object.freeze([
+	'string',
+	'openKey',
+	'other',
+])
+
+/** Lists all escape activity classes verified against `tests/fixtures/matrices/schemaMaskString.md`. */
+export const SCHEMA_MASK_STRING_ESCAPES: readonly MatrixValue[] = Object.freeze(['zero', 'active'])
+
+/** Lists all pending UTF-8 classes verified against `tests/fixtures/matrices/schemaMaskString.md`. */
+export const SCHEMA_MASK_STRING_PENDINGS: readonly MatrixValue[] = Object.freeze(['zero', 'active'])
+
+/** Lists all `minLength` need classes verified against `tests/fixtures/matrices/schemaMaskString.md`. */
+export const SCHEMA_MASK_STRING_NEEDEDS: readonly MatrixValue[] = Object.freeze([
+	'zero',
+	'positive',
+])
+
+/** Lists all `maxLength` headroom classes verified against `tests/fixtures/matrices/schemaMaskString.md`. */
+export const SCHEMA_MASK_STRING_REMAININGS: readonly MatrixValue[] = Object.freeze([
+	'negative',
+	'zero',
+	'bounded',
+	'unbounded',
+])
+
+/** Lists all closing `prefixChars` classes verified against `tests/fixtures/matrices/schemaMaskString.md`. */
+export const SCHEMA_MASK_STRING_PREFIX_CHARS: readonly MatrixValue[] = Object.freeze([
+	'belowMin',
+	'inRange',
+	'overMax',
+	'na',
+])
+
+/** Lists all interior UTF-16 `units` classes verified against `tests/fixtures/matrices/schemaMaskString.md`. */
+export const SCHEMA_MASK_STRING_UNITS: readonly MatrixValue[] = Object.freeze([
+	'one',
+	'two',
+	'over',
+	'na',
+])
+
+/** Lists prose grounding rules checked by `scanMatrixSpoken` over `schemaMaskString.md`. */
+export const SCHEMA_MASK_STRING_MATRIX_SPOKEN: ReadonlyArray<
+	readonly [pattern: RegExp, fields: readonly string[]]
+> = Object.freeze([
+	[/\bphase\s+(?:string|openKey|other)\b/i, ['phase']],
+	[/\bescape\s+(?:zero|active)\b/i, ['escape']],
+	[/\bpending\s+(?:zero|active)\b/i, ['pending']],
+	[/\bneeded\s+(?:zero|positive)\b/i, ['needed']],
+	[/\bremaining\s+(?:negative|zero|bounded|unbounded)\b/i, ['remaining']],
+	[/\bprefixChars\s+(?:belowMin|inRange|overMax|na)\b/i, ['prefixChars']],
+	[/\bunits\s+(?:one|two|over|na)\b/i, ['units']],
+])
+
+/** Reads `tests/fixtures/matrices/schemaMaskString.md` through `@orkestrel/test/server`. */
+export function readSchemaMaskStringMatrix(): Matrix {
+	return readMatrix(join(WORKSPACE_ROOT, 'tests', 'fixtures', 'matrices'), 'schemaMaskString')
+}
+
+function advanceBytes(
+	mask: ReturnType<typeof createSchemaMask>,
+	text: string,
+	initial?: SchemaMaskState,
+): SchemaMaskState {
+	return Array.from(UTF8_ENCODER.encode(text)).reduce(
+		(state, byte) => mask.advance(state, byte),
+		initial ?? mask.clear(),
+	)
+}
+
+function hasBit(bits: Uint32Array, tokenId: number): boolean {
+	return ((bits[tokenId >>> 5] ?? 0) & (1 << (tokenId & 31))) !== 0
+}
+
+function recordSchemaMaskCase(
+	cases: MatrixCase[],
+	vocabulary: number,
+	subject: Readonly<Record<string, MatrixValue>>,
+	mask: ReturnType<typeof createSchemaMask>,
+	state: SchemaMaskState,
+	route: string,
+	interiorToken: number,
+	closingToken: number,
+	allowedInterior: string,
+	allowedClosing: string,
+): void {
+	const bits = mask.bitset(state, vocabulary)
+	if (bits === undefined) throw new Error('SchemaMask bitset returned undefined.')
+	const interior = hasBit(bits, interiorToken) ? allowedInterior : 'blocked'
+	const closing = hasBit(bits, closingToken) ? allowedClosing : 'blocked'
+	cases.push({ subject, observed: { route, interior, closing } })
+}
+
+/** Collects live `SchemaMask` string-routing matrix cases covering all 22 rows of `schemaMaskString.md`. */
+export function collectSchemaMaskStringMatrixCases(): readonly MatrixCase[] {
+	const alphabet = buildByteTable()
+	const extraTexts = ['ab', 'abc', '😀', 'a"', '😀"', 'abc"', '",', '"}', 'a",', '😀"}', 'abc",']
+	const extras = extraTexts.map((text) =>
+		Array.from(UTF8_ENCODER.encode(text), (byte) => alphabet[byte] ?? '').join(''),
+	)
+	const endId = alphabet.length + extras.length
+	const tokens = [...alphabet, ...extras, '<|end|>']
+	const tokenizer = new Tokenizer({
+		tokens,
+		types: tokens.map((_, id) => (id < endId ? TOKEN_TYPES.normal : TOKEN_TYPES.control)),
+		merges: [],
+		patterns: [],
+		end: endId,
+		ends: [endId],
+	})
+	const vocabulary = tokens.length
+	const tokA = 0x61
+	const tokAstral = alphabet.length + extraTexts.indexOf('😀')
+	const tokAbc = alphabet.length + extraTexts.indexOf('abc')
+	const tokClose0 = 0x22
+	const tokClose1 = alphabet.length + extraTexts.indexOf('a"')
+	const tokClose2 = alphabet.length + extraTexts.indexOf('😀"')
+	const tokClose3 = alphabet.length + extraTexts.indexOf('abc"')
+	const tokClose0Obj = alphabet.length + extraTexts.indexOf('"}')
+	const tokClose1Comma = alphabet.length + extraTexts.indexOf('a",')
+	const tokClose2Obj = alphabet.length + extraTexts.indexOf('😀"}')
+	const tokClose3Comma = alphabet.length + extraTexts.indexOf('abc",')
+
+	const openObjMask = createSchemaMask({
+		grammar: compileSchemaGrammar({ type: 'object', additionalProperties: { type: 'string' } }),
+		tokenizer,
+		vocabulary,
+	})
+	const openKeyBase = advanceBytes(openObjMask, '{"')
+	const openKeyEsc = advanceBytes(openObjMask, '\\', openKeyBase)
+	const openKeyPend = openObjMask.advance(openKeyBase, 0xc3)
+
+	const unboundedMask = createSchemaMask({
+		grammar: compileSchemaGrammar({
+			type: 'object',
+			required: ['a'],
+			additionalProperties: false,
+			properties: { a: { type: 'string', minLength: 0, maxLength: 32 }, b: { type: 'string' } },
+		}),
+		tokenizer,
+		vocabulary,
+	})
+	const unboundedStr = advanceBytes(unboundedMask, '{"a":"')
+	const unboundedEsc = advanceBytes(unboundedMask, '\\', unboundedStr)
+	const unboundedPend = unboundedMask.advance(unboundedStr, 0xc3)
+
+	const minUnboundedMask = createSchemaMask({
+		grammar: compileSchemaGrammar({
+			type: 'object',
+			required: ['a'],
+			additionalProperties: false,
+			properties: { a: { type: 'string', minLength: 2, maxLength: 32 }, b: { type: 'string' } },
+		}),
+		tokenizer,
+		vocabulary,
+	})
+	const minUnboundedStr = advanceBytes(minUnboundedMask, '{"a":"')
+
+	const zeroRemMask = createSchemaMask({
+		grammar: compileSchemaGrammar({
+			type: 'object',
+			required: ['a'],
+			additionalProperties: false,
+			properties: { a: { type: 'string', minLength: 0, maxLength: 2 }, b: { type: 'string' } },
+		}),
+		tokenizer,
+		vocabulary,
+	})
+	const zeroRemStr = advanceBytes(zeroRemMask, '{"a":"ab')
+	const negRemState: SchemaMaskState = {
+		key: 's0:2:3:0:0:128:191:0',
+		accepted: false,
+		free: false,
+		threads: [
+			{
+				key: 's0:2:3:0:0:128:191:0',
+				frames: [
+					{
+						phase: 'string',
+						min: 0,
+						max: 2,
+						length: 3,
+						escape: 0,
+						pending: 0,
+						low: 0x80,
+						high: 0xbf,
+						astral: false,
+					},
+				],
+			},
+		],
+	}
+
+	const bounded1Mask = createSchemaMask({
+		grammar: compileSchemaGrammar({
+			type: 'object',
+			required: ['a'],
+			additionalProperties: false,
+			properties: { a: { type: 'string', minLength: 0, maxLength: 1 }, b: { type: 'string' } },
+		}),
+		tokenizer,
+		vocabulary,
+	})
+	const bounded1Str = advanceBytes(bounded1Mask, '{"a":"')
+
+	const bounded2Mask = createSchemaMask({
+		grammar: compileSchemaGrammar({
+			type: 'object',
+			required: ['a'],
+			additionalProperties: false,
+			properties: { a: { type: 'string', minLength: 0, maxLength: 2 }, b: { type: 'string' } },
+		}),
+		tokenizer,
+		vocabulary,
+	})
+	const bounded2Str = advanceBytes(bounded2Mask, '{"a":"')
+
+	const minBounded1Mask = createSchemaMask({
+		grammar: compileSchemaGrammar({
+			type: 'object',
+			required: ['a'],
+			additionalProperties: false,
+			properties: { a: { type: 'string', minLength: 1, maxLength: 1 }, b: { type: 'string' } },
+		}),
+		tokenizer,
+		vocabulary,
+	})
+	const minBounded1Str = advanceBytes(minBounded1Mask, '{"a":"')
+
+	const minBounded2Mask = createSchemaMask({
+		grammar: compileSchemaGrammar({
+			type: 'object',
+			required: ['a'],
+			additionalProperties: false,
+			properties: { a: { type: 'string', minLength: 2, maxLength: 2 }, b: { type: 'string' } },
+		}),
+		tokenizer,
+		vocabulary,
+	})
+	const minBounded2Str = advanceBytes(minBounded2Mask, '{"a":"')
+
+	const cases: MatrixCase[] = []
+
+	// Non-string, openKey, escape, pending, and remaining < 0 routing
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'other',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'zero',
+			remaining: 'unbounded',
+			prefixChars: 'na',
+			units: 'na',
+		},
+		openObjMask,
+		openObjMask.clear(),
+		'general',
+		0x7b,
+		0x7b,
+		'scanned',
+		'scanned',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'openKey',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'zero',
+			remaining: 'unbounded',
+			prefixChars: 'na',
+			units: 'na',
+		},
+		openObjMask,
+		openKeyBase,
+		'openKeyIndex',
+		tokA,
+		tokClose0,
+		'openKeyBits',
+		'suffixScan',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'openKey',
+			escape: 'active',
+			pending: 'zero',
+			needed: 'zero',
+			remaining: 'unbounded',
+			prefixChars: 'na',
+			units: 'na',
+		},
+		openObjMask,
+		openKeyEsc,
+		'general',
+		0x6e,
+		0x6e,
+		'scanned',
+		'scanned',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'openKey',
+			escape: 'zero',
+			pending: 'active',
+			needed: 'zero',
+			remaining: 'unbounded',
+			prefixChars: 'na',
+			units: 'na',
+		},
+		openObjMask,
+		openKeyPend,
+		'general',
+		0xa9,
+		0xa9,
+		'scanned',
+		'scanned',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'active',
+			pending: 'zero',
+			needed: 'zero',
+			remaining: 'unbounded',
+			prefixChars: 'na',
+			units: 'na',
+		},
+		unboundedMask,
+		unboundedEsc,
+		'general',
+		0x6e,
+		0x6e,
+		'scanned',
+		'scanned',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'active',
+			needed: 'zero',
+			remaining: 'unbounded',
+			prefixChars: 'na',
+			units: 'na',
+		},
+		unboundedMask,
+		unboundedPend,
+		'general',
+		0xa9,
+		0xa9,
+		'scanned',
+		'scanned',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'zero',
+			remaining: 'negative',
+			prefixChars: 'na',
+			units: 'na',
+		},
+		zeroRemMask,
+		negRemState,
+		'empty',
+		tokA,
+		tokClose0,
+		'blocked',
+		'blocked',
+	)
+
+	// Unbounded fast path (needed=zero and needed=positive)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'zero',
+			remaining: 'unbounded',
+			prefixChars: 'inRange',
+			units: 'one',
+		},
+		unboundedMask,
+		unboundedStr,
+		'stringFree',
+		tokA,
+		tokClose1Comma,
+		'freeBits',
+		'allSuffix',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'zero',
+			remaining: 'unbounded',
+			prefixChars: 'inRange',
+			units: 'two',
+		},
+		unboundedMask,
+		unboundedStr,
+		'stringFree',
+		tokAstral,
+		tokClose2Obj,
+		'freeBits',
+		'allSuffix',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'positive',
+			remaining: 'unbounded',
+			prefixChars: 'belowMin',
+			units: 'one',
+		},
+		minUnboundedMask,
+		minUnboundedStr,
+		'stringMin',
+		tokA,
+		tokClose1,
+		'interiorBits',
+		'byChars',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'positive',
+			remaining: 'unbounded',
+			prefixChars: 'belowMin',
+			units: 'two',
+		},
+		minUnboundedMask,
+		minUnboundedStr,
+		'stringMin',
+		tokAstral,
+		tokClose0,
+		'interiorBits',
+		'byChars',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'positive',
+			remaining: 'unbounded',
+			prefixChars: 'inRange',
+			units: 'one',
+		},
+		minUnboundedMask,
+		minUnboundedStr,
+		'stringMin',
+		tokA,
+		tokClose2Obj,
+		'interiorBits',
+		'byChars',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'positive',
+			remaining: 'unbounded',
+			prefixChars: 'inRange',
+			units: 'two',
+		},
+		minUnboundedMask,
+		minUnboundedStr,
+		'stringMin',
+		tokAstral,
+		tokClose3Comma,
+		'interiorBits',
+		'byChars',
+	)
+
+	// remaining === 0 (zero interior bits)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'zero',
+			remaining: 'zero',
+			prefixChars: 'inRange',
+			units: 'over',
+		},
+		zeroRemMask,
+		zeroRemStr,
+		'stringZero',
+		tokA,
+		tokClose0Obj,
+		'cachedBits',
+		'byChars',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'zero',
+			remaining: 'zero',
+			prefixChars: 'overMax',
+			units: 'over',
+		},
+		zeroRemMask,
+		zeroRemStr,
+		'stringZero',
+		tokAstral,
+		tokClose1,
+		'cachedBits',
+		'byChars',
+	)
+
+	// Bounded fast path (0 < remaining < maxStringUnits = 3)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'zero',
+			remaining: 'bounded',
+			prefixChars: 'inRange',
+			units: 'one',
+		},
+		bounded1Mask,
+		bounded1Str,
+		'stringBounded',
+		tokA,
+		tokClose1Comma,
+		'cachedBits',
+		'byChars',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'zero',
+			remaining: 'bounded',
+			prefixChars: 'inRange',
+			units: 'two',
+		},
+		bounded2Mask,
+		bounded2Str,
+		'stringBounded',
+		tokAstral,
+		tokClose2Obj,
+		'cachedBits',
+		'byChars',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'zero',
+			remaining: 'bounded',
+			prefixChars: 'inRange',
+			units: 'over',
+		},
+		bounded1Mask,
+		bounded1Str,
+		'stringBounded',
+		tokAstral,
+		tokClose1,
+		'cachedBits',
+		'byChars',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'zero',
+			remaining: 'bounded',
+			prefixChars: 'overMax',
+			units: 'one',
+		},
+		bounded1Mask,
+		bounded1Str,
+		'stringBounded',
+		tokA,
+		tokClose2,
+		'cachedBits',
+		'byChars',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'zero',
+			remaining: 'bounded',
+			prefixChars: 'overMax',
+			units: 'two',
+		},
+		bounded2Mask,
+		bounded2Str,
+		'stringBounded',
+		tokAstral,
+		tokClose3,
+		'cachedBits',
+		'byChars',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'zero',
+			remaining: 'bounded',
+			prefixChars: 'overMax',
+			units: 'over',
+		},
+		bounded1Mask,
+		bounded1Str,
+		'stringBounded',
+		tokAstral,
+		tokClose2,
+		'cachedBits',
+		'byChars',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'positive',
+			remaining: 'bounded',
+			prefixChars: 'belowMin',
+			units: 'one',
+		},
+		minBounded2Mask,
+		minBounded2Str,
+		'stringBounded',
+		tokA,
+		tokClose1,
+		'cachedBits',
+		'byChars',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'positive',
+			remaining: 'bounded',
+			prefixChars: 'belowMin',
+			units: 'two',
+		},
+		minBounded2Mask,
+		minBounded2Str,
+		'stringBounded',
+		tokAstral,
+		tokClose0,
+		'cachedBits',
+		'byChars',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'positive',
+			remaining: 'bounded',
+			prefixChars: 'inRange',
+			units: 'one',
+		},
+		minBounded2Mask,
+		minBounded2Str,
+		'stringBounded',
+		tokA,
+		tokClose2Obj,
+		'cachedBits',
+		'byChars',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'positive',
+			remaining: 'bounded',
+			prefixChars: 'inRange',
+			units: 'two',
+		},
+		minBounded2Mask,
+		minBounded2Str,
+		'stringBounded',
+		tokAstral,
+		tokClose2Obj,
+		'cachedBits',
+		'byChars',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'positive',
+			remaining: 'bounded',
+			prefixChars: 'inRange',
+			units: 'over',
+		},
+		minBounded1Mask,
+		minBounded1Str,
+		'stringBounded',
+		tokAstral,
+		tokClose1Comma,
+		'cachedBits',
+		'byChars',
+	)
+	recordSchemaMaskCase(
+		cases,
+		vocabulary,
+		{
+			phase: 'string',
+			escape: 'zero',
+			pending: 'zero',
+			needed: 'positive',
+			remaining: 'bounded',
+			prefixChars: 'overMax',
+			units: 'over',
+		},
+		minBounded2Mask,
+		minBounded2Str,
+		'stringBounded',
+		tokAbc,
+		tokClose3Comma,
+		'cachedBits',
+		'byChars',
+	)
+
 	return Object.freeze(cases)
 }

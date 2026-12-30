@@ -1,0 +1,49 @@
+# SchemaMaskString
+
+Answers which bitmask routing path (`general`, `openKeyIndex`, `empty`, `stringFree`, `stringMin`, `stringZero`, `stringBounded`), interior-token admission, and closing-suffix admission `SchemaMask` selects across `phase`, `escape`, `pending`, `needed`, `remaining`, `prefixChars`, and `units` bounds (including UTF-16 astral `units = 2`).
+
+## Reading
+
+Every row matches a `SchemaMask` string-routing subject when all populated condition cells match. Blank cells impose no check. Every active row (`state` is `holds`) concludes `route`, `interior`, and `closing`, and overlapping active rows must agree on every outcome key.
+
+## Axes
+
+| column      | part      | from                                                                                                                    |
+| ----------- | --------- | ----------------------------------------------------------------------------------------------------------------------- |
+| phase       | condition | Top frame phase (`string`, `openKey`, `other`)                                                                          |
+| escape      | condition | Whether a string or open-key escape sequence is active (`zero`, `active`)                                               |
+| pending     | condition | Whether a split multi-byte UTF-8 sequence is pending (`zero`, `active`)                                                 |
+| needed      | condition | Remaining `minLength` requirement `max(0, min - length)` (`zero`, `positive`)                                           |
+| remaining   | condition | Remaining `maxLength` headroom `max - length` relative to `maxStringUnits` (`negative`, `zero`, `bounded`, `unbounded`) |
+| prefixChars | condition | Closing token UTF-16 `prefixChars` relative to `[needed, remaining]` (`belowMin`, `inRange`, `overMax`, `na`)           |
+| units       | condition | Interior token UTF-16 `units` relative to `remaining` (`one`, `two`, `over`, `na`)                                      |
+| route       | outcome   | Bitmask dispatch route (`general`, `openKeyIndex`, `empty`, `stringFree`, `stringMin`, `stringZero`, `stringBounded`)   |
+| interior    | outcome   | Interior token bitset source or outcome (`scanned`, `openKeyBits`, `freeBits`, `interiorBits`, `cachedBits`, `blocked`) |
+| closing     | outcome   | Closing token bitset source or outcome (`scanned`, `suffixScan`, `allSuffix`, `byChars`, `blocked`)                     |
+
+## Rules
+
+| id                  | phase   | escape | pending | needed   | remaining | prefixChars | units      | route         | interior     | closing    | why                                                                                                                                           | state | today |
+| ------------------- | ------- | ------ | ------- | -------- | --------- | ----------- | ---------- | ------------- | ------------ | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ----- | ----- |
+| schemaMaskString-1  | other   |        |         |          |           | na          | na         | general       | scanned      | scanned    | For phase other, prefixChars na and units na fall through to the general LCP scan.                                                            | holds |       |
+| schemaMaskString-2  | openKey | zero   | zero    |          |           | na          | na         | openKeyIndex  | openKeyBits  | suffixScan | For phase openKey with escape zero and pending zero, prefixChars na and units na use openKeyBits and closingPieces scan.                      | holds |       |
+| schemaMaskString-3  | openKey | active |         |          |           | na          | na         | general       | scanned      | scanned    | For phase openKey with escape active, prefixChars na and units na fall back to the general LCP scan.                                          | holds |       |
+| schemaMaskString-4  | openKey | zero   | active  |          |           | na          | na         | general       | scanned      | scanned    | For phase openKey with escape zero and pending active, prefixChars na and units na fall back to the general LCP scan.                         | holds |       |
+| schemaMaskString-5  | string  | active |         |          |           | na          | na         | general       | scanned      | scanned    | For phase string with escape active, prefixChars na and units na fall back to the general LCP scan.                                           | holds |       |
+| schemaMaskString-6  | string  | zero   | active  |          |           | na          | na         | general       | scanned      | scanned    | For phase string with escape zero and pending active, prefixChars na and units na fall back to the general LCP scan.                          | holds |       |
+| schemaMaskString-7  | string  | zero   | zero    |          | negative  | na          | na         | empty         | blocked      | blocked    | For phase string with escape zero, pending zero, and remaining negative, prefixChars na and units na admit zero tokens.                       | holds |       |
+| schemaMaskString-8  | string  | zero   | zero    | zero     | unbounded | inRange     | one        | stringFree    | freeBits     | allSuffix  | For phase string, escape zero, pending zero, needed zero, remaining unbounded, prefixChars inRange, and units one, use freeBits.              | holds |       |
+| schemaMaskString-9  | string  | zero   | zero    | zero     | unbounded | inRange     | two        | stringFree    | freeBits     | allSuffix  | For phase string, escape zero, pending zero, needed zero, remaining unbounded, prefixChars inRange, and units two, use freeBits.              | holds |       |
+| schemaMaskString-10 | string  | zero   | zero    | positive | unbounded | belowMin    | one \| two | stringMin     | interiorBits | blocked    | For phase string, escape zero, pending zero, needed positive, remaining unbounded, prefixChars belowMin, and units one or two, block closing. | holds |       |
+| schemaMaskString-11 | string  | zero   | zero    | positive | unbounded | inRange     | one \| two | stringMin     | interiorBits | byChars    | For phase string, escape zero, pending zero, needed positive, remaining unbounded, prefixChars inRange, and units one or two, filter byChars. | holds |       |
+| schemaMaskString-12 | string  | zero   | zero    | zero     | zero      | inRange     | over       | stringZero    | blocked      | byChars    | For phase string, escape zero, pending zero, needed zero, remaining zero, prefixChars inRange, and units over, block interior only.           | holds |       |
+| schemaMaskString-13 | string  | zero   | zero    | zero     | zero      | overMax     | over       | stringZero    | blocked      | blocked    | For phase string, escape zero, pending zero, needed zero, remaining zero, prefixChars overMax, and units over, block both.                    | holds |       |
+| schemaMaskString-14 | string  | zero   | zero    | zero     | bounded   | inRange     | one        | stringBounded | cachedBits   | byChars    | For phase string, escape zero, pending zero, needed zero, remaining bounded, prefixChars inRange, and units one, use cachedBits.              | holds |       |
+| schemaMaskString-15 | string  | zero   | zero    | zero     | bounded   | inRange     | two        | stringBounded | cachedBits   | byChars    | For phase string, escape zero, pending zero, needed zero, remaining bounded, prefixChars inRange, and units two, use cachedBits.              | holds |       |
+| schemaMaskString-16 | string  | zero   | zero    | zero     | bounded   | inRange     | over       | stringBounded | blocked      | byChars    | For phase string, escape zero, pending zero, needed zero, remaining bounded, prefixChars inRange, and units over, block interior.             | holds |       |
+| schemaMaskString-17 | string  | zero   | zero    | zero     | bounded   | overMax     | one \| two | stringBounded | cachedBits   | blocked    | For phase string, escape zero, pending zero, needed zero, remaining bounded, prefixChars overMax, and units one or two, block closing.        | holds |       |
+| schemaMaskString-18 | string  | zero   | zero    | zero     | bounded   | overMax     | over       | stringBounded | blocked      | blocked    | For phase string, escape zero, pending zero, needed zero, remaining bounded, prefixChars overMax, and units over, block both.                 | holds |       |
+| schemaMaskString-19 | string  | zero   | zero    | positive | bounded   | belowMin    | one \| two | stringBounded | cachedBits   | blocked    | For phase string, escape zero, pending zero, needed positive, remaining bounded, prefixChars belowMin, and units one or two, block closing.   | holds |       |
+| schemaMaskString-20 | string  | zero   | zero    | positive | bounded   | inRange     | one \| two | stringBounded | cachedBits   | byChars    | For phase string, escape zero, pending zero, needed positive, remaining bounded, prefixChars inRange, and units one or two, filter byChars.   | holds |       |
+| schemaMaskString-21 | string  | zero   | zero    | positive | bounded   | inRange     | over       | stringBounded | blocked      | byChars    | For phase string, escape zero, pending zero, needed positive, remaining bounded, prefixChars inRange, and units over, block interior.         | holds |       |
+| schemaMaskString-22 | string  | zero   | zero    | positive | bounded   | overMax     | over       | stringBounded | blocked      | blocked    | For phase string, escape zero, pending zero, needed positive, remaining bounded, prefixChars overMax, and units over, block both.             | holds |       |
