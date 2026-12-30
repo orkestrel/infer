@@ -48,6 +48,7 @@ import {
 	stepAdamW,
 	BACKWARD_LIMITS,
 	buildConvolveArguments,
+	scanRepetition,
 	buildOuterPass,
 	buildPassSection,
 	buildRecurArguments,
@@ -25412,9 +25413,10 @@ describe('schema mask byte helpers', () => {
 		[{ phase: 'array', node: 1, stage: 'comma', count: 2, spaces: 0 }, 'a1:comma:2:0'],
 		[
 			{ phase: 'object', node: 0, stage: 'colon', seen: ['a', 'b'], active: 1, spaces: 2 },
-			'o0:colon:1:2:a\u0000b',
+			'o0:colon:1:2::a\u0000b',
 		],
-		[{ phase: 'object', node: 0, stage: 'open', seen: [], spaces: 0 }, 'o0:open::0:'],
+		[{ phase: 'object', node: 0, stage: 'open', seen: [], spaces: 0 }, 'o0:open::0::'],
+		[{ phase: 'object', node: 0, stage: 'open', seen: [], spaces: 0, count: 1 }, 'o0:open::0:1:'],
 		[{ phase: 'key', node: 0, offset: 2, choices: [1] }, 'k0:2:1'],
 		[
 			{ phase: 'openKey', node: 5, escape: 1, pending: 0, low: 0, high: 0, raw: 'ab' },
@@ -25422,5 +25424,35 @@ describe('schema mask byte helpers', () => {
 		],
 	])('renders the key of the frame %o', (frame, key) => {
 		expect(renderMaskFrameKey(frame)).toBe(key)
+	})
+})
+
+describe('scanRepetition', () => {
+	it('flags alphanumeric runs and non-uniform periodic cycles meeting span limits while sparing separators', () => {
+		expect(scanRepetition(`ok ${'0'.repeat(24)}`)).toStrictEqual({
+			kind: 'run',
+			onset: 3,
+			period: 1,
+			span: 24,
+			preview: '0',
+		})
+		expect(scanRepetition('abc1'.repeat(6))).toStrictEqual({
+			kind: 'cycle',
+			onset: 0,
+			period: 4,
+			span: 24,
+			preview: 'abc1',
+		})
+		for (const clean of [
+			'plain text',
+			'0'.repeat(23),
+			'| --- | --- | --- |',
+			'| 0 | 0 | 0 |',
+			'ha ha ha',
+			'-'.repeat(30),
+			'='.repeat(30),
+		]) {
+			expect(scanRepetition(clean)).toBeUndefined()
+		}
 	})
 })

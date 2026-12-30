@@ -60,9 +60,10 @@ export function compileKernel(strict: boolean, shared: boolean): WebAssembly.Mod
  * `integer` (`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`), `boolean`, `null`,
  * `const`, `enum`, `anyOf`, `oneOf`, and unconstrained `{}` schemas. Contradictory bounds, empty
  * `enum`/`anyOf`/`oneOf`/`prefixItems`, unsupported constraint keywords (`pattern`, `format`,
- * `multipleOf`, `allOf`, `$ref`, `if`, `then`, `else`, `dependentRequired`, `propertyNames`,
- * `minProperties`, `maxProperties`, `uniqueItems`, `contains`, `unevaluatedProperties`),
- * unsatisfiable `not: {}`, or `required` keys absent from `properties` under
+ * `multipleOf`, `allOf`, `$ref`, `if`, `then`, `else`, `dependentRequired`, `minProperties`,
+ * `uniqueItems`, `contains`, `unevaluatedProperties`), non-`maxLength` `propertyNames` keywords,
+ * unsatisfiable `not: {}`, `maxProperties` below `required.length`, required keys longer than
+ * `propertyNames.maxLength`, or `required` keys absent from `properties` under
  * `additionalProperties: false` throw `InferError` with code `'ARGUMENT'`.
  *
  * An object node lists its properties in the order `properties` enumerates them, which is the order
@@ -142,9 +143,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 		'then',
 		'else',
 		'dependentRequired',
-		'propertyNames',
 		'minProperties',
-		'maxProperties',
 		'uniqueItems',
 		'contains',
 		'unevaluatedProperties',
@@ -724,8 +723,71 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 						code: 'ARGUMENT',
 					})
 				}
+				const maxPropertiesRaw = candidate['maxProperties']
+				if (
+					maxPropertiesRaw !== undefined &&
+					(!isNonNegativeInteger(maxPropertiesRaw) || !isSafeInteger(maxPropertiesRaw))
+				) {
+					throw new InferError(
+						'A schema grammar requires `maxProperties` to be a non-negative integer.',
+						{ code: 'ARGUMENT', context: { maxProperties: maxPropertiesRaw } },
+					)
+				}
+				const propertyNamesRaw = candidate['propertyNames']
+				if (propertyNamesRaw !== undefined && !isRecord(propertyNamesRaw)) {
+					throw new InferError('A schema grammar requires `propertyNames` to be an object.', {
+						code: 'ARGUMENT',
+					})
+				}
+				if (propertyNamesRaw !== undefined) {
+					for (const key of Object.keys(propertyNamesRaw)) {
+						if (key !== 'maxLength') {
+							throw new InferError(
+								`A schema grammar refuses unsupported \`propertyNames\` keyword ${JSON.stringify(key)}.`,
+								{ code: 'ARGUMENT', context: { keyword: `propertyNames.${key}` } },
+							)
+						}
+					}
+				}
+				const namesMaxRaw =
+					propertyNamesRaw === undefined ? undefined : propertyNamesRaw['maxLength']
+				if (
+					namesMaxRaw !== undefined &&
+					(!isNonNegativeInteger(namesMaxRaw) || !isSafeInteger(namesMaxRaw))
+				) {
+					throw new InferError(
+						'A schema grammar requires `propertyNames.maxLength` to be a non-negative integer.',
+						{ code: 'ARGUMENT', context: { maxLength: namesMaxRaw } },
+					)
+				}
 				const requiredList = Array.from(new Set(requiredRaw ?? [])).toSorted()
 				const requiredSet = new Set(requiredList)
+				if (maxPropertiesRaw !== undefined && requiredList.length > maxPropertiesRaw) {
+					throw new InferError(
+						`The schema is unsatisfiable because required keys (${requiredList.length}) exceed \`maxProperties\` (${maxPropertiesRaw}).`,
+						{
+							code: 'ARGUMENT',
+							context: {
+								unsatisfiable: true,
+								maxProperties: maxPropertiesRaw,
+								required: requiredList.length,
+							},
+						},
+					)
+				}
+				if (namesMaxRaw !== undefined) {
+					for (const name of requiredList) {
+						if (name.length > namesMaxRaw) {
+							throw new InferError(
+								`The schema is unsatisfiable because required key ${JSON.stringify(name)} exceeds \`propertyNames.maxLength\` (${namesMaxRaw}).`,
+								{
+									code: 'ARGUMENT',
+									context: { unsatisfiable: true, property: name, maxLength: namesMaxRaw },
+								},
+							)
+						}
+					}
+				}
 				const additionalRaw = candidate['additionalProperties']
 				if (additionalRaw !== undefined && !isBoolean(additionalRaw) && !isRecord(additionalRaw)) {
 					throw new InferError(
@@ -743,6 +805,10 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 							`A schema grammar requires property ${JSON.stringify(name)} to be a JSON Schema object.`,
 							{ code: 'ARGUMENT', context: { property: name } },
 						)
+					}
+					if (namesMaxRaw !== undefined && name.length > namesMaxRaw) {
+						refused.push(name)
+						continue
 					}
 					const compiledProp = attempt(() => compileSchemaGrammar(propSchema))
 					if (!compiledProp.success) {
@@ -886,6 +952,8 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 						...(refused.length === 0 || additionalNode === false
 							? {}
 							: { refused: Object.freeze(refused) }),
+						...(maxPropertiesRaw === undefined ? {} : { max: maxPropertiesRaw }),
+						...(namesMaxRaw === undefined ? {} : { names: Object.freeze({ max: namesMaxRaw }) }),
 					}),
 				)
 				compiled.grammar = Object.freeze({ root, nodes: Object.freeze(nodes) })

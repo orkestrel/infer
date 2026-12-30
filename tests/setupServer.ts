@@ -2749,13 +2749,16 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 	},
 ])
 
-/** Lists all declared `ProseMask` states verified against `tests/fixtures/matrices/proseMask.md`. */
+/** Lists all declared `ProseMask` phases verified against `tests/fixtures/matrices/proseMask.md`. */
 export const PROSE_MASK_MATRIX_STATES: readonly MatrixValue[] = Object.freeze([
 	'owed',
+	'owed1',
+	'owed2',
 	'open',
 	'brace',
 	'tick1',
 	'tick2',
+	'spent',
 ])
 
 /** Lists all classified token pieces verified against `tests/fixtures/matrices/proseMask.md`. */
@@ -2772,14 +2775,21 @@ export const PROSE_MASK_MATRIX_TOKENS: readonly MatrixValue[] = Object.freeze([
 	'spaceQuote',
 	'tick',
 	'doubleTick',
+	'keyEnd',
+	'keyBrace',
+	'colon',
+	'colonBrace',
 ])
 
 /** Lists prose grounding rules checked by `scanMatrixSpoken` over `proseMask.md`. */
 export const PROSE_MASK_MATRIX_SPOKEN: ReadonlyArray<
 	readonly [pattern: RegExp, fields: readonly string[]]
 > = Object.freeze([
-	[/\b(?:owed|open|brace|tick1|tick2)\s+state\b/i, ['from']],
+	[/\b(?:owed|owed1|owed2|open|brace|tick1|tick2|spent)\s+state\b/i, ['from']],
 	[/\btokenClass\b/i, ['tokenClass']],
+	[/\bdepth\b/i, ['depth']],
+	[/\bquoted\b/i, ['quoted']],
+	[/\brepeated\b/i, ['repetition']],
 ])
 
 /** Reads `tests/fixtures/matrices/proseMask.md` through `@orkestrel/test/server`. */
@@ -2787,17 +2797,32 @@ export function readProseMaskMatrix(): Matrix {
 	return readMatrix(join(WORKSPACE_ROOT, 'tests', 'fixtures', 'matrices'), 'proseMask')
 }
 
-/** Collects exhaustive live `ProseMask` matrix cases over all 5 states and 12 token classes. */
+/** Collects exhaustive live `ProseMask` matrix cases over all 8 phases, 16 token classes, depth, quoted, and repetition. */
 export function collectProseMaskMatrixCases(): readonly MatrixCase[] {
 	const alphabet = buildByteTable()
-	const extras = ['{"', '```', 'Hello {', ' "', '``', '<|im_end|>']
+	const extras = [
+		'{"',
+		'```',
+		'Hello {',
+		' "',
+		'``',
+		'"kind":',
+		'"kind":{',
+		' : {',
+		'000000000000000000000000',
+		'<|im_end|>',
+	]
 	const tokens = [...alphabet, ...extras]
 	const jsonStart = alphabet.length
 	const fence = jsonStart + 1
 	const helloBrace = jsonStart + 2
 	const spaceQuote = jsonStart + 3
 	const doubleTick = jsonStart + 4
-	const end = jsonStart + 5
+	const keyEnd = jsonStart + 5
+	const keyBrace = jsonStart + 6
+	const colonBrace = jsonStart + 7
+	const run24 = jsonStart + 8
+	const end = jsonStart + 9
 	const tokenizer = new Tokenizer({
 		tokens,
 		types: tokens.map((_, id) => (id < end ? TOKEN_TYPES.normal : TOKEN_TYPES.control)),
@@ -2808,17 +2833,35 @@ export function collectProseMaskMatrixCases(): readonly MatrixCase[] {
 	})
 	const mask = new ProseMask({ tokenizer, refused: [end] })
 	const owed = mask.clear()
-	const open = mask.advance(owed, 0x41)
-	const brace = mask.advance(open, 0x7b)
-	const tick1 = mask.advance(open, 0x60)
-	const tick2 = mask.advance(tick1, 0x60)
-	const stateMap: Readonly<Record<string, ReturnType<ProseMask['clear']>>> = {
+	const owed1 = mask.advance(owed, 0x20)
+	const owed2 = mask.advance(owed1, 0x20)
+	const openZeroNo = mask.advance(owed, 0x41)
+	const openPosNo = mask.advance(mask.advance(openZeroNo, 0x7b), 0x41)
+	const openPosYes = mask.advance(openPosNo, 0x22)
+	const bracePosNo = mask.advance(openZeroNo, 0x7b)
+	const tick1ZeroNo = mask.advance(openZeroNo, 0x60)
+	const tick2ZeroNo = mask.advance(tick1ZeroNo, 0x60)
+	const tick1PosNo = mask.advance(openPosNo, 0x60)
+	const tick2PosNo = mask.advance(tick1PosNo, 0x60)
+	const tick1PosYes = mask.advance(openPosYes, 0x60)
+	const tick2PosYes = mask.advance(tick1PosYes, 0x60)
+	const spent = mask.advance(openZeroNo, run24)
+	const configurations: ReadonlyArray<ReturnType<ProseMask['clear']>> = [
 		owed,
-		open,
-		brace,
-		tick1,
-		tick2,
-	}
+		owed1,
+		owed2,
+		openZeroNo,
+		openPosNo,
+		openPosYes,
+		bracePosNo,
+		tick1ZeroNo,
+		tick2ZeroNo,
+		tick1PosNo,
+		tick2PosNo,
+		tick1PosYes,
+		tick2PosYes,
+		spent,
+	]
 	const tokenMap: Readonly<Record<string, number>> = {
 		end,
 		ws: 0x20,
@@ -2832,15 +2875,18 @@ export function collectProseMaskMatrixCases(): readonly MatrixCase[] {
 		spaceQuote,
 		tick: 0x60,
 		doubleTick,
+		keyEnd,
+		keyBrace,
+		colon: 0x3a,
+		colonBrace,
 	}
 	const cases: MatrixCase[] = []
-	for (const fromValue of PROSE_MASK_MATRIX_STATES) {
-		const from = String(fromValue)
-		const state = stateMap[from]
-		if (state === undefined) continue
+	for (const state of configurations) {
 		const logits = new Float32Array(tokens.length)
 		mask.mask(state, logits)
 		const endStatus = logits[end] === Number.NEGATIVE_INFINITY ? 'refused' : 'allowed'
+		const depth = state.depth > 0 ? 'positive' : 'zero'
+		const quoted = state.quoted ? 'yes' : 'no'
 		for (const tokenClassValue of PROSE_MASK_MATRIX_TOKENS) {
 			const tokenClass = String(tokenClassValue)
 			const tokenId = tokenMap[tokenClass]
@@ -2848,10 +2894,37 @@ export function collectProseMaskMatrixCases(): readonly MatrixCase[] {
 			const next = mask.advance(state, tokenId)
 			const tokenBlocked = logits[tokenId] === Number.NEGATIVE_INFINITY ? 'blocked' : 'allowed'
 			cases.push({
-				subject: { from, tokenClass },
-				observed: { to: next.key, tokenBlocked, endStatus },
+				subject: { from: state.phase, tokenClass, depth, quoted, repetition: 'clean' },
+				observed: { to: next.phase, tokenBlocked, endStatus },
 			})
 		}
+	}
+	// Trigger repetition transition cases on open/brace/tick1/tick2 with 23 zeros followed by '0'.
+	const zeros23 = Array.from({ length: 23 }, () => 0x30)
+	for (const seed of [openZeroNo, bracePosNo, tick1ZeroNo, tick2ZeroNo]) {
+		const tailState = zeros23.reduce((cur, id) => mask.advance(cur, id), seed)
+		const pre = mask.advance(
+			zeros23.slice(0, 22).reduce((cur, id) => mask.advance(cur, id), seed),
+			0x30,
+		)
+		const logits = new Float32Array(tokens.length)
+		mask.mask(pre, logits)
+		const endStatus = logits[end] === Number.NEGATIVE_INFINITY ? 'refused' : 'allowed'
+		const next = mask.advance(tailState, 0x30)
+		cases.push({
+			subject: {
+				from: pre.phase,
+				tokenClass: 'plain',
+				depth: pre.depth > 0 ? 'positive' : 'zero',
+				quoted: pre.quoted ? 'yes' : 'no',
+				repetition: 'repeated',
+			},
+			observed: {
+				to: next.phase,
+				tokenBlocked: logits[0x30] === Number.NEGATIVE_INFINITY ? 'blocked' : 'allowed',
+				endStatus,
+			},
+		})
 	}
 	return Object.freeze(cases)
 }

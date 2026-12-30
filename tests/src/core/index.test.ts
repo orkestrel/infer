@@ -1157,6 +1157,12 @@ describe('src core entry', () => {
 				'isParameterScale',
 				'resolveOptimizerStep',
 				'resolveSpanWeights',
+				'PROSE_OWED_LIMIT',
+				'REPETITION_PERIOD_LIMIT',
+				'REPETITION_RUN_LIMIT',
+				'REPETITION_SPAN_LIMIT',
+				'isProseMaskState',
+				'scanRepetition',
 			].toSorted(),
 		)
 	})

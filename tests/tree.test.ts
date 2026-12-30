@@ -67,16 +67,22 @@ describe('TLA-ts concurrency models', () => {
 })
 
 describe('ProseMask decision matrix', () => {
-	it('verifies all 5 states, END refusal/admission, spoken grounding, and planted controls', () => {
+	it('verifies all 8 phases, 16 token classes, depth/quoted/repetition rules, @orkestrel/reason parity, and planted controls', () => {
 		const matrix = readProseMaskMatrix()
 		const cases = filterMatrixDistinct(collectProseMaskMatrixCases())
 		const subjects = cases.map((entry) => entry.subject)
+		expect(matrix.rows).toHaveLength(49)
 		expect(renderMatrixFindings(scanMatrix(matrix))).toBe('')
 		expect(renderMatrixFindings(scanMatrixUnlisted(matrix, 'from', PROSE_MASK_MATRIX_STATES))).toBe(
 			'',
 		)
 		expect(
 			renderMatrixFindings(scanMatrixUnlisted(matrix, 'tokenClass', PROSE_MASK_MATRIX_TOKENS)),
+		).toBe('')
+		expect(renderMatrixFindings(scanMatrixUnlisted(matrix, 'depth', ['zero', 'positive']))).toBe('')
+		expect(renderMatrixFindings(scanMatrixUnlisted(matrix, 'quoted', ['no', 'yes']))).toBe('')
+		expect(
+			renderMatrixFindings(scanMatrixUnlisted(matrix, 'repetition', ['clean', 'repeated'])),
 		).toBe('')
 		expect(renderMatrixFindings(scanMatrixCases(matrix, cases, 'today'))).toBe('')
 		expect(renderMatrixFindings(scanMatrixCases(matrix, cases, 'ruled'))).toBe('')
@@ -87,11 +93,24 @@ describe('ProseMask decision matrix', () => {
 		)
 		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'endStatus', 'today'))).toBe('')
 		expect(renderMatrixFindings(scanMatrixSpoken(matrix, PROSE_MASK_MATRIX_SPOKEN))).toBe('')
+		const reasonEngine = createReason({ reasoners: [createLogicalReasoner()] })
+		expect(buildMatrixDefinition(matrix, 'today').rules).toHaveLength(49)
+		expect(renderMatrixFindings(scanMatrixReason(matrix, subjects, reasonEngine, 'today'))).toBe('')
 
 		const conflicted = appendMatrixConflict(matrix, 'proseMask-1', 'endStatus', 'allowed')
 		expect(scanMatrix(conflicted).length).toBeGreaterThan(0)
 		expect(
+			scanMatrixUnlisted(matrix, 'tokenClass', [...PROSE_MASK_MATRIX_TOKENS, 'unknown']).length,
+		).toBeGreaterThan(0)
+		expect(scanMatrixIdle(matrix, subjects.slice(0, 5), 'today').length).toBeGreaterThan(0)
+		expect(
 			scanMatrixCases({ ...matrix, rows: matrix.rows.slice(1) }, cases).length,
+		).toBeGreaterThan(0)
+		expect(
+			scanMatrixSpoken(
+				replaceMatrixWhy(matrix, 'proseMask-1', 'Mentions quoted without checking it.'),
+				PROSE_MASK_MATRIX_SPOKEN,
+			).length,
 		).toBeGreaterThan(0)
 	})
 })

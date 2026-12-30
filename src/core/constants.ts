@@ -3186,6 +3186,47 @@ export const SCHEMA_SPACE_LIMIT = 16
 export const SCHEMA_FORCE_LIMIT = 128
 
 /**
+ * Holds the maximum non-opening tokens admitted while `ProseMask` remains in an owed phase before
+ * refusing non-opening tokens in `owed2`.
+ *
+ * @example
+ * ```ts
+ * PROSE_OWED_LIMIT // 2
+ * ```
+ */
+export const PROSE_OWED_LIMIT = 2
+
+/**
+ * Holds the minimum consecutive alphanumeric character run length flagged by `scanRepetition`.
+ *
+ * @example
+ * ```ts
+ * REPETITION_RUN_LIMIT // 24
+ * ```
+ */
+export const REPETITION_RUN_LIMIT = 24
+
+/**
+ * Holds the minimum periodic cycle span floor in UTF-16 code units flagged by `scanRepetition`.
+ *
+ * @example
+ * ```ts
+ * REPETITION_SPAN_LIMIT // 24
+ * ```
+ */
+export const REPETITION_SPAN_LIMIT = 24
+
+/**
+ * Holds the maximum periodic cycle period in UTF-16 code units inspected by `scanRepetition`.
+ *
+ * @example
+ * ```ts
+ * REPETITION_PERIOD_LIMIT // 120
+ * ```
+ */
+export const REPETITION_PERIOD_LIMIT = 120
+
+/**
  * Holds how many of the last token ids the presence penalty reads: Ollama's default
  * `repeat_last_n`, which it passes to llama.cpp's penalty sampler as `penalty_last_n`.
  *

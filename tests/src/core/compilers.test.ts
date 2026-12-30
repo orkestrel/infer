@@ -1438,9 +1438,7 @@ describe('compileSchemaGrammar', () => {
 			'then',
 			'else',
 			'dependentRequired',
-			'propertyNames',
 			'minProperties',
-			'maxProperties',
 			'uniqueItems',
 			'contains',
 			'unevaluatedProperties',
@@ -1456,6 +1454,47 @@ describe('compileSchemaGrammar', () => {
 			additionalProperties: false,
 		})
 		expect(withPropertyNamedThen.nodes[withPropertyNamedThen.root]?.form).toBe('object')
+	})
+
+	it('compiles maxProperties and propertyNames.maxLength while refusing invalid or unsatisfiable bounds', () => {
+		const bounded = compileSchemaGrammar({
+			type: 'object',
+			properties: { short: { type: 'string' }, tooLongOptional: { type: 'string' } },
+			additionalProperties: { type: 'string' },
+			maxProperties: 3,
+			propertyNames: { maxLength: 6 },
+		})
+		const root = bounded.nodes[bounded.root]
+		if (root?.form !== 'object') throw new Error('expected compiled object node')
+		expect(root.max).toBe(3)
+		expect(root.names).toStrictEqual({ max: 6 })
+		expect(root.properties.map((prop) => prop.name)).toStrictEqual(['short'])
+		expect(root.refused).toStrictEqual(['tooLongOptional'])
+		expect(
+			captureError(() =>
+				compileSchemaGrammar({ type: 'object', propertyNames: { pattern: '^[a-z]+$' } }),
+			),
+		).toMatchObject({ code: 'ARGUMENT', context: { keyword: 'propertyNames.pattern' } })
+		expect(
+			captureError(() =>
+				compileSchemaGrammar({
+					type: 'object',
+					properties: { a: { type: 'string' }, b: { type: 'string' } },
+					required: ['a', 'b'],
+					maxProperties: 1,
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT', context: { unsatisfiable: true } })
+		expect(
+			captureError(() =>
+				compileSchemaGrammar({
+					type: 'object',
+					properties: { longKey: { type: 'string' } },
+					required: ['longKey'],
+					propertyNames: { maxLength: 3 },
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT', context: { unsatisfiable: true } })
 	})
 
 	it('compiles prefixItems tuples and refuses empty prefixItems or minItems past items: false', () => {

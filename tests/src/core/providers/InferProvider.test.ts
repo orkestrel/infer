@@ -4549,4 +4549,25 @@ describe('InferProvider measure', () => {
 			context: { rank: ADAPTER_RANK_LIMIT + 1, limit: ADAPTER_RANK_LIMIT },
 		})
 	})
+
+	it('validates provider options.mask strictly and rejects unknown keys or non-boolean compact', async () => {
+		const options = await createBackboneOptions(buildTinyBase(), 16)
+		const backbone = new Backbone(options)
+		onTestFinished(() => backbone.destroy())
+		expect(
+			() => new InferProvider({ backbone, template: 'hi', mask: { compact: true } }),
+		).not.toThrow()
+		expect(
+			captureError(() =>
+				Reflect.construct(InferProvider, [
+					{ backbone, template: 'hi', mask: { compact: true, extra: 1 } },
+				]),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+		expect(
+			captureError(() =>
+				Reflect.construct(InferProvider, [{ backbone, template: 'hi', mask: { compact: 'yes' } }]),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
 })

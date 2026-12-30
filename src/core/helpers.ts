@@ -249,6 +249,7 @@ import type {
 	UNetStage,
 	VAEArchitecture,
 	MaskFrame,
+	RepetitionFinding,
 } from './types.js'
 import type { THREAD_OPCODES } from './constants.js'
 import type { WGSLProgram, WGSLStruct } from '@orkestrel/wgsl'
@@ -469,6 +470,9 @@ import {
 	DIFFUSER_SPACINGS,
 	DIFFUSER_STRIP_LIMIT,
 	BATCH_BLOCK,
+	REPETITION_PERIOD_LIMIT,
+	REPETITION_RUN_LIMIT,
+	REPETITION_SPAN_LIMIT,
 } from './constants.js'
 import { headRecordContract } from './contracts.js'
 import { isInferError, InferError } from './errors.js'
@@ -50755,7 +50759,7 @@ export function renderMaskFrameKey(frame: MaskFrame): string {
 		case 'array':
 			return `a${frame.node}:${frame.stage}:${frame.count}:${frame.spaces}`
 		case 'object':
-			return `o${frame.node}:${frame.stage}:${frame.active ?? ''}:${frame.spaces}:${frame.seen.join('\u0000')}`
+			return `o${frame.node}:${frame.stage}:${frame.active ?? ''}:${frame.spaces}:${frame.count ?? ''}:${frame.seen.join('\u0000')}`
 		case 'key':
 			return `k${frame.node}:${frame.offset}:${frame.choices.join(',')}`
 		case 'openKey':
@@ -50841,4 +50845,60 @@ export function computeMaskLength(
 	max: number | undefined,
 ): number {
 	return max === undefined ? Math.min(current + delta, min) : current + delta
+}
+
+/**
+ * Scans trailing generated text for a repeated alphanumeric run or periodic cycle.
+ *
+ * @param text - The trailing text window to inspect
+ * @returns The first matching repetition finding, or `undefined` when clean
+ *
+ * @example
+ * ```ts
+ * scanRepetition('plain text') // undefined
+ * ```
+ */
+export function scanRepetition(text: string): RepetitionFinding | undefined {
+	const alnumPattern = /[\p{L}\p{N}]/u
+	const runCursor = { index: 0 }
+	while (runCursor.index < text.length) {
+		const start = runCursor.index
+		const codePoint = text.codePointAt(start) ?? 0
+		const step = codePoint > 0xffff ? 2 : 1
+		const ch = text.slice(start, start + step)
+		const end = { cursor: start + step }
+		while (end.cursor < text.length && text.slice(end.cursor, end.cursor + step) === ch) {
+			end.cursor += step
+		}
+		const span = end.cursor - start
+		if (span >= REPETITION_RUN_LIMIT && alnumPattern.test(ch)) {
+			return { kind: 'run', onset: start, period: 1, span, preview: ch }
+		}
+		runCursor.index = end.cursor
+	}
+	for (let period = 3; period <= REPETITION_PERIOD_LIMIT; period += 1) {
+		const minSpanLimit = Math.max(REPETITION_SPAN_LIMIT, period * 3)
+		for (let onset = 0; onset + minSpanLimit <= text.length; onset += 1) {
+			const gram = text.slice(onset, onset + period)
+			if (!alnumPattern.test(gram) || !Array.from(gram).some((ch) => ch !== gram[0])) continue
+			if (
+				text.slice(onset + period, onset + period * 2) !== gram ||
+				text.slice(onset + period * 2, onset + period * 3) !== gram
+			) {
+				continue
+			}
+			const cursor = { offset: onset + period * 3 }
+			while (
+				cursor.offset + period <= text.length &&
+				text.slice(cursor.offset, cursor.offset + period) === gram
+			) {
+				cursor.offset += period
+			}
+			const span = cursor.offset - onset
+			if (span >= REPETITION_SPAN_LIMIT) {
+				return { kind: 'cycle', onset, period, span, preview: gram.slice(0, 48) }
+			}
+		}
+	}
+	return undefined
 }

@@ -220,6 +220,7 @@ export class InferProvider implements InferProviderInterface {
 	readonly #shift: ShiftOptions | undefined
 	readonly #drafter: DrafterInterface | undefined
 	readonly #truncate: boolean
+	readonly #compact: boolean
 	readonly #timeout: number | undefined
 	readonly #trust: boolean
 	readonly #adapters: AdapterManager
@@ -303,6 +304,13 @@ export class InferProvider implements InferProviderInterface {
 				adapters: optionalOption((value): value is Readonly<Record<string, AdapterInterface>> =>
 					isRecord(value),
 				),
+				mask: optionalOption((value): value is { readonly compact?: boolean } => {
+					if (!isRecord(value)) return false
+					for (const key of Object.keys(value)) {
+						if (key !== 'compact') return false
+					}
+					return value['compact'] === undefined || isBoolean(value['compact'])
+				}),
 			} satisfies OptionFieldsFor<InferProviderOptions>,
 			{
 				door: 'InferProvider',
@@ -364,6 +372,7 @@ export class InferProvider implements InferProviderInterface {
 		this.#shift = resolved.shift === undefined ? undefined : pickDefined(resolved.shift)
 		this.#drafter = resolved.drafter
 		this.#truncate = resolved.truncate
+		this.#compact = resolved.mask?.compact ?? false
 		this.#timeout = resolved.timeout
 		this.#trust = resolved.trust
 		this.#adapters = new AdapterManager({
@@ -1490,6 +1499,7 @@ export class InferProvider implements InferProviderInterface {
 				grammar: compileSchemaGrammar(schema),
 				tokenizer,
 				vocabulary: this.#backbone.architecture.vocabulary,
+				compact: this.#compact,
 			})
 		}
 		const cached = this.#masks.get(schemaKey)
@@ -1502,6 +1512,7 @@ export class InferProvider implements InferProviderInterface {
 			grammar: compileSchemaGrammar(schema),
 			tokenizer,
 			vocabulary: this.#backbone.architecture.vocabulary,
+			compact: this.#compact,
 		})
 		if (this.#masks.size >= PROVIDER_MASK_CACHE) {
 			const oldest = this.#masks.keys().next().value

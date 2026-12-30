@@ -6040,6 +6040,8 @@ export interface InferProviderOptions {
 	readonly trust?: boolean
 	/** Holds named LoRA adapters selectable per call through `InferProviderStreamOptions.adapter`. */
 	readonly adapters?: Readonly<Record<string, AdapterInterface>>
+	/** Holds provider-level mask settings applied across constrained calls. */
+	readonly mask?: { readonly compact?: boolean }
 }
 
 /**
@@ -7601,6 +7603,8 @@ export type SchemaNode =
 			readonly required: readonly string[]
 			readonly additional: number | false
 			readonly refused?: readonly string[]
+			readonly max?: number
+			readonly names?: { readonly max: number }
 	  }
 	| { readonly form: 'union'; readonly branches: readonly number[] }
 	| { readonly form: 'any' }
@@ -7675,6 +7679,7 @@ export type MaskFrame =
 			readonly seen: readonly string[]
 			readonly active?: number
 			readonly spaces: number
+			readonly count?: number
 	  }
 	| {
 			readonly phase: 'key'
@@ -7741,6 +7746,47 @@ export interface SchemaMaskState extends MaskState {
 }
 
 /**
+ * Carries an immutable prose decoding state produced by `ProseMask.clear` and `ProseMask.advance`.
+ *
+ * @example
+ * ```ts
+ * const state = mask.clear()
+ * state.phase // 'owed'
+ * ```
+ */
+export interface ProseMaskState extends MaskState {
+	/** Holds the active prose transition phase, including bounded owed states and terminal `spent`. */
+	readonly phase: 'owed' | 'owed1' | 'owed2' | 'open' | 'brace' | 'tick1' | 'tick2' | 'spent'
+	/** Holds the exact count of unclosed `{` braces emitted in prose. */
+	readonly depth: number
+	/** True when the last visible emitted character was `"`; false otherwise. */
+	readonly quoted: boolean
+	/** Holds the bounded trailing text window inspected for repetition runs and periodic cycles. */
+	readonly tail: string
+}
+
+/**
+ * Describes a repeated alphanumeric character run or periodic cycle detected in trailing text.
+ *
+ * @example
+ * ```ts
+ * const finding: RepetitionFinding = { kind: 'run', onset: 10, period: 1, span: 24, preview: '0' }
+ * ```
+ */
+export interface RepetitionFinding {
+	/** Names whether a repeated alphanumeric character run or a periodic cycle matched. */
+	readonly kind: 'run' | 'cycle'
+	/** Holds the character offset in the inspected text where the repetition starts. */
+	readonly onset: number
+	/** Holds `1` for `'run'`, or the repeating cycle period (`<= REPETITION_PERIOD_LIMIT`) for `'cycle'`. */
+	readonly period: number
+	/** Holds the total matched length in UTF-16 code units (`>= REPETITION_RUN_LIMIT` or `REPETITION_SPAN_LIMIT`). */
+	readonly span: number
+	/** Holds a short snippet of the repeating character or cycle text. */
+	readonly preview: string
+}
+
+/**
  * Configures a `SchemaMask` over a compiled grammar and a tokenizer.
  *
  * @example
@@ -7757,6 +7803,8 @@ export interface SchemaMaskOptions {
 	readonly vocabulary?: number
 	/** If `true`, `force` emits BPE-safe deterministic token runs; if `false`, `force` always returns `undefined` so every step samples from logits. Default: `true`. */
 	readonly forced?: boolean
+	/** If `true`, disallows structural JSON whitespace outside strings; if `false`, allows up to `SCHEMA_SPACE_LIMIT` bytes. Default: `false`. */
+	readonly compact?: boolean
 }
 
 /**
@@ -7852,6 +7900,8 @@ export interface SchemaMaskInterface extends MaskInterface<SchemaMaskState> {
 	readonly grammar: SchemaGrammar
 	/** True if `force` emits BPE-safe deterministic token runs; false if forcing is disabled. */
 	readonly forced: boolean
+	/** True if structural JSON whitespace outside strings is disallowed; false otherwise. */
+	readonly compact: boolean
 	/**
 	 * Checks whether the grammar state represents a complete valid JSON document.
 	 *

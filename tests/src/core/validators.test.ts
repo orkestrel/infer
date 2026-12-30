@@ -55,6 +55,7 @@ import {
 	isPositiveInteger,
 	isPositiveNumber,
 	isPrefillResult,
+	isProseMaskState,
 	isRoundResult,
 	isSchemaGrammar,
 	isSchemaMaskState,
@@ -469,6 +470,75 @@ describe('isMaskState', () => {
 				{ key: 'done', accepted: true, free: 'no' },
 				...createHostileValues(),
 			].some((value) => isMaskState(value)),
+		).toBe(false)
+	})
+})
+
+describe('isProseMaskState', () => {
+	it('admits valid prose mask states and refuses malformed values', () => {
+		expect(
+			isProseMaskState({
+				key: 'owed:0:0',
+				accepted: false,
+				free: false,
+				phase: 'owed',
+				depth: 0,
+				quoted: false,
+				tail: '',
+			}),
+		).toBe(true)
+		expect(
+			isProseMaskState({
+				key: 'spent:0:0',
+				accepted: true,
+				free: false,
+				phase: 'spent',
+				depth: 0,
+				quoted: false,
+				tail: '',
+			}),
+		).toBe(true)
+		expect(
+			[
+				{ key: 'owed', accepted: false, free: false },
+				{
+					key: 'owed:0:0',
+					accepted: false,
+					free: false,
+					phase: 'bogus',
+					depth: 0,
+					quoted: false,
+					tail: '',
+				},
+				{
+					key: 'open:0:0',
+					accepted: true,
+					free: false,
+					phase: 'open',
+					depth: -1,
+					quoted: false,
+					tail: '',
+				},
+				{
+					key: 'open:0:0',
+					accepted: true,
+					free: false,
+					phase: 'open',
+					depth: 0,
+					quoted: 'no',
+					tail: '',
+				},
+				{
+					key: 'open:0:0',
+					accepted: true,
+					free: false,
+					phase: 'open',
+					depth: 0,
+					quoted: false,
+					tail: 123,
+				},
+				...createHostileValues(),
+			].some((value) => isProseMaskState(value)),
 		).toBe(false)
 	})
 })

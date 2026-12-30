@@ -57,6 +57,7 @@ import type {
 	QuantizationRecipe,
 	RoundResult,
 	SchemaGrammar,
+	ProseMaskState,
 	SchemaMaskState,
 	ScoreResult,
 	SectionEntry,
@@ -1628,6 +1629,39 @@ export function isSchemaMaskState(value: unknown): value is SchemaMaskState {
 					frames: arrayOf(isRecord),
 				}),
 			),
+		})(value),
+	)
+}
+
+/**
+ * Checks whether a value is a `ProseMaskState` carrying `MaskState` fields and bounded prose state.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `ProseMaskState`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isProseMaskState({ key: 'owed', accepted: false, free: false, phase: 'owed', depth: 0, quoted: false, tail: '' }) // true
+ * ```
+ */
+export function isProseMaskState(value: unknown): value is ProseMaskState {
+	return holds(() =>
+		recordOf({
+			key: isString,
+			accepted: isBoolean,
+			free: isBoolean,
+			phase: (candidate): candidate is ProseMaskState['phase'] =>
+				candidate === 'owed' ||
+				candidate === 'owed1' ||
+				candidate === 'owed2' ||
+				candidate === 'open' ||
+				candidate === 'brace' ||
+				candidate === 'tick1' ||
+				candidate === 'tick2' ||
+				candidate === 'spent',
+			depth: andOf(isNonNegativeInteger, isSafeInteger),
+			quoted: isBoolean,
+			tail: isString,
 		})(value),
 	)
 }

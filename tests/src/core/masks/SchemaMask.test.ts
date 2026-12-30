@@ -2206,4 +2206,81 @@ describe('SchemaMask vocabulary index WeakMap cache and multi-mask isolation', (
 			}
 		},
 	)
+
+	it('isolates compact and non-compact masks over one grammar/tokenizer/vocabulary cache slot', () => {
+		const { tokenizer, vocabulary } = createSchemaTestTokenizer()
+		const grammar = compileSchemaGrammar({
+			type: 'object',
+			properties: { ok: { const: true } },
+			required: ['ok'],
+			additionalProperties: false,
+		})
+		const relaxed = createSchemaMask({ grammar, tokenizer, vocabulary, compact: false })
+		const compact = createSchemaMask({ grammar, tokenizer, vocabulary, compact: true })
+		expect(relaxed.compact).toBe(false)
+		expect(compact.compact).toBe(true)
+		const openRelaxed = relaxed.advance(relaxed.clear(), 0x7b)
+		const openCompact = compact.advance(compact.clear(), 0x7b)
+		const logitsRelaxed = new Float32Array(vocabulary)
+		const logitsCompact = new Float32Array(vocabulary)
+		relaxed.mask(openRelaxed, logitsRelaxed)
+		compact.mask(openCompact, logitsCompact)
+		expect(logitsRelaxed[0x20]).toBe(0)
+		expect(logitsRelaxed[0x09]).toBe(0)
+		expect(logitsCompact[0x20]).toBe(Number.NEGATIVE_INFINITY)
+		expect(logitsCompact[0x09]).toBe(Number.NEGATIVE_INFINITY)
+		expect(logitsCompact[0x0a]).toBe(Number.NEGATIVE_INFINITY)
+		expect(logitsCompact[0x22]).toBe(0)
+		// Querying relaxed again must stay uncorrupted by compact's cache slot.
+		const logitsRelaxedAgain = new Float32Array(vocabulary)
+		relaxed.mask(openRelaxed, logitsRelaxedAgain)
+		expect(logitsRelaxedAgain[0x20]).toBe(0)
+		expect(captureError(() => compact.advance(openCompact, 0x20))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(relaxed.advance(openRelaxed, 0x20).accepted).toBe(false)
+	})
+
+	it('enforces maxProperties and propertyNames.maxLength with bitset, mask, advance, and force parity', () => {
+		const { tokenizer, vocabulary, endId } = createSchemaTestTokenizer()
+		const schema: SchemaDocument = {
+			type: 'object',
+			properties: { a: { type: 'string' } },
+			additionalProperties: { type: 'string' },
+			maxProperties: 2,
+			propertyNames: { maxLength: 3 },
+		}
+		const mask = createSchemaMask({ grammar: compileSchemaGrammar(schema), tokenizer, vocabulary })
+		// One declared key + one undeclared key hits maxProperties=2, forcing closing `}` instead of `,`.
+		const atMax = Array.from(UTF8_ENCODER.encode('{"a":"x","bb":"y"')).reduce(
+			(cur, byte) => mask.advance(cur, byte),
+			mask.clear(),
+		)
+		expect(mask.force(atMax)).toStrictEqual([0x7d, endId])
+		const atMaxLogits = new Float32Array(vocabulary)
+		mask.mask(atMax, atMaxLogits)
+		expect(atMaxLogits[0x2c]).toBe(Number.NEGATIVE_INFINITY)
+		expect(atMaxLogits[0x7d]).toBe(0)
+		// Optional declared key skipped before undeclared key must NOT inflate count!
+		const oneUndeclared = Array.from(UTF8_ENCODER.encode('{"bb":"y"')).reduce(
+			(cur, byte) => mask.advance(cur, byte),
+			mask.clear(),
+		)
+		const oneLogits = new Float32Array(vocabulary)
+		mask.mask(oneUndeclared, oneLogits)
+		expect(oneLogits[0x2c]).toBe(0)
+		// A 3-char openKey hits propertyNames.maxLength=3: only `"` closes it, no 4th char allowed.
+		const fullKey = Array.from(UTF8_ENCODER.encode('{"abc')).reduce(
+			(cur, byte) => mask.advance(cur, byte),
+			mask.clear(),
+		)
+		const keyLogits = new Float32Array(vocabulary)
+		mask.mask(fullKey, keyLogits)
+		expect(keyLogits[0x22]).toBe(0)
+		expect(keyLogits[0x64]).toBe(Number.NEGATIVE_INFINITY)
+		const keyBits = requireValue(mask.bitset(fullKey, vocabulary))
+		expect(((keyBits[0x22 >>> 5] ?? 0) & (1 << (0x22 & 31))) !== 0).toBe(true)
+		expect(((keyBits[0x64 >>> 5] ?? 0) & (1 << (0x64 & 31))) !== 0).toBe(false)
+		expect(captureError(() => mask.advance(fullKey, 0x64))).toMatchObject({ code: 'ARGUMENT' })
+	})
 })
