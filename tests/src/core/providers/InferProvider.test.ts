@@ -4563,11 +4563,11 @@ describe('InferProvider measure', () => {
 					{ backbone, template: 'hi', mask: { compact: true, extra: 1 } },
 				]),
 			),
-		).toMatchObject({ code: 'ARGUMENT' })
+		).toMatchObject({ code: 'ARGUMENT', context: { field: 'mask.extra' } })
 		expect(
 			captureError(() =>
 				Reflect.construct(InferProvider, [{ backbone, template: 'hi', mask: { compact: 'yes' } }]),
 			),
-		).toMatchObject({ code: 'ARGUMENT' })
+		).toMatchObject({ code: 'ARGUMENT', context: { field: 'mask.compact' } })
 	})
 })

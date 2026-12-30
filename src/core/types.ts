@@ -5962,9 +5962,7 @@ export interface ThinkUsage {
 }
 
 /**
- * Configures an infer provider: identity, model override, backbone or scheduler, template or format,
- * encoder, image decoder, sampler, cap, stop strings, think default, replay policy, context shift,
- * drafter, truncation, and timeout.
+ * Configures an infer provider: identity, model override, backbone or scheduler, template or format, encoder, image decoder, sampler, cap, stop strings, think default, replay policy, context shift, drafter, truncation, timeout, trust, adapters, and mask options (`compact`).
  *
  * @remarks
  * `id` defaults to a random UUID, and `name` defaults to `'infer'`. `template` is a chat template's
@@ -7659,7 +7657,7 @@ export type MaskFrame =
 			readonly max?: number
 			readonly length: number
 			readonly escape: 0 | 1 | 2 | 3 | 4 | 5
-			readonly pending: number
+			readonly owed: number
 			readonly low: number
 			readonly high: number
 			readonly astral: boolean
@@ -7691,7 +7689,7 @@ export type MaskFrame =
 			readonly phase: 'openKey'
 			readonly node: number
 			readonly escape: 0 | 1 | 2 | 3 | 4 | 5
-			readonly pending: number
+			readonly owed: number
 			readonly low: number
 			readonly high: number
 			readonly raw: string
@@ -7746,7 +7744,7 @@ export interface SchemaMaskState extends MaskState {
 }
 
 /**
- * Carries an immutable prose decoding state produced by `ProseMask.clear` and `ProseMask.advance`.
+ * Carries an immutable prose decoding state produced by `ProseMask.clear` and `ProseMask.advance`, including optional in-brace string state, held brace depth, and streaming UTF-8 carry bytes.
  *
  * @example
  * ```ts
@@ -7763,19 +7761,25 @@ export interface ProseMaskState extends MaskState {
 	readonly quoted: boolean
 	/** Holds the bounded trailing text window inspected for repetition runs and periodic cycles. */
 	readonly tail: string
+	/** True when an unclosed `"` string literal is open inside the innermost `{` brace. */
+	readonly string?: boolean
+	/** Holds the count of `}` braces held while inside an unclosed quoted string at `depth > 0`. */
+	readonly held?: number
+	/** Holds up to three incomplete trailing UTF-8 bytes carried into the next token decode. */
+	readonly carry?: readonly number[]
 }
 
 /**
- * Describes a repeated alphanumeric character run or periodic cycle detected in trailing text.
+ * Describes a repeated alphanumeric character run or periodic cycle detected in trailing text (`form: 'run' | 'cycle'`).
  *
  * @example
  * ```ts
- * const finding: RepetitionFinding = { kind: 'run', onset: 10, period: 1, span: 24, preview: '0' }
+ * const finding: RepetitionFinding = { form: 'run', onset: 10, period: 1, span: 24, preview: '0' }
  * ```
  */
 export interface RepetitionFinding {
 	/** Names whether a repeated alphanumeric character run or a periodic cycle matched. */
-	readonly kind: 'run' | 'cycle'
+	readonly form: 'run' | 'cycle'
 	/** Holds the character offset in the inspected text where the repetition starts. */
 	readonly onset: number
 	/** Holds `1` for `'run'`, or the repeating cycle period (`<= REPETITION_PERIOD_LIMIT`) for `'cycle'`. */

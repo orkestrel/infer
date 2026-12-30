@@ -470,6 +470,8 @@ import {
 	DIFFUSER_SPACINGS,
 	DIFFUSER_STRIP_LIMIT,
 	BATCH_BLOCK,
+	REPETITION_ALNUM_PATTERN,
+	REPETITION_MARK_PATTERN,
 	REPETITION_PERIOD_LIMIT,
 	REPETITION_RUN_LIMIT,
 	REPETITION_SPAN_LIMIT,
@@ -50753,7 +50755,7 @@ export function renderMaskFrameKey(frame: MaskFrame): string {
 		case 'enum':
 			return `e${frame.node}:${frame.offset}:${frame.choices.join(',')}`
 		case 'string':
-			return `s${frame.min}:${frame.max ?? ''}:${frame.length}:${frame.escape}:${frame.pending}:${frame.low}:${frame.high}:${frame.astral ? '1' : '0'}`
+			return `s${frame.min}:${frame.max ?? ''}:${frame.length}:${frame.escape}:${frame.owed}:${frame.low}:${frame.high}:${frame.astral ? '1' : '0'}`
 		case 'number':
 			return `n${frame.node}:${frame.text}`
 		case 'array':
@@ -50763,7 +50765,7 @@ export function renderMaskFrameKey(frame: MaskFrame): string {
 		case 'key':
 			return `k${frame.node}:${frame.offset}:${frame.choices.join(',')}`
 		case 'openKey':
-			return `ok${frame.node}:${frame.escape}:${frame.pending}:${frame.low}:${frame.high}:${frame.raw}`
+			return `ok${frame.node}:${frame.escape}:${frame.owed}:${frame.low}:${frame.high}:${frame.raw}`
 	}
 }
 
@@ -50825,10 +50827,10 @@ export function matchesHexDigit(byte: number): boolean {
 }
 
 /**
- * Computes a string frame's next UTF-16 length, capped at `min` when the string has no maximum.
+ * Computes a string frame's next code-point length, capped at `min` when the string has no maximum.
  *
  * @param current - The length so far
- * @param delta - The UTF-16 code units to add
+ * @param delta - The code points to add
  * @param min - The string's minimum length
  * @param max - The string's maximum length, or `undefined` for an unbounded string
  * @returns The next length
@@ -50848,7 +50850,8 @@ export function computeMaskLength(
 }
 
 /**
- * Scans trailing generated text for a repeated alphanumeric run or periodic cycle.
+ * Scans trailing generated text for a repeated alphanumeric run or periodic cycle using Unicode
+ * base-plus-combining-mark clusters, zero-allocation equality probes, and single-line pipe exemptions.
  *
  * @param text - The trailing text window to inspect
  * @returns The first matching repetition finding, or `undefined` when clean
@@ -50859,44 +50862,151 @@ export function computeMaskLength(
  * ```
  */
 export function scanRepetition(text: string): RepetitionFinding | undefined {
-	const alnumPattern = /[\p{L}\p{N}]/u
-	const runCursor = { index: 0 }
-	while (runCursor.index < text.length) {
-		const start = runCursor.index
-		const codePoint = text.codePointAt(start) ?? 0
-		const step = codePoint > 0xffff ? 2 : 1
-		const ch = text.slice(start, start + step)
-		const end = { cursor: start + step }
-		while (end.cursor < text.length && text.slice(end.cursor, end.cursor + step) === ch) {
-			end.cursor += step
+	if (text.length < REPETITION_RUN_LIMIT && text.length < REPETITION_SPAN_LIMIT) return undefined
+	const starts: number[] = []
+	const ends: number[] = []
+	const alnumFlags: number[] = []
+	const cluster = { index: 0 }
+	while (cluster.index < text.length) {
+		const start = cluster.index
+		const cp = text.codePointAt(start) ?? 0
+		cluster.index += cp > 0xffff ? 2 : 1
+		while (cluster.index < text.length) {
+			const markCp = text.codePointAt(cluster.index) ?? 0
+			const markLen = markCp > 0xffff ? 2 : 1
+			if (!REPETITION_MARK_PATTERN.test(text.slice(cluster.index, cluster.index + markLen))) break
+			cluster.index += markLen
 		}
-		const span = end.cursor - start
-		if (span >= REPETITION_RUN_LIMIT && alnumPattern.test(ch)) {
-			return { kind: 'run', onset: start, period: 1, span, preview: ch }
-		}
-		runCursor.index = end.cursor
+		starts.push(start)
+		ends.push(cluster.index)
+		alnumFlags.push(REPETITION_ALNUM_PATTERN.test(text.slice(start, cluster.index)) ? 1 : 0)
 	}
-	for (let period = 3; period <= REPETITION_PERIOD_LIMIT; period += 1) {
-		const minSpanLimit = Math.max(REPETITION_SPAN_LIMIT, period * 3)
-		for (let onset = 0; onset + minSpanLimit <= text.length; onset += 1) {
-			const gram = text.slice(onset, onset + period)
-			if (!alnumPattern.test(gram) || !Array.from(gram).some((ch) => ch !== gram[0])) continue
-			if (
-				text.slice(onset + period, onset + period * 2) !== gram ||
-				text.slice(onset + period * 2, onset + period * 3) !== gram
-			) {
-				continue
+	const alnum = Uint8Array.from(alnumFlags)
+	const count = starts.length
+	if (count < REPETITION_RUN_LIMIT && count < REPETITION_SPAN_LIMIT) return undefined
+	const run = { start: 0, end: 1 }
+	while (run.start < count) {
+		run.end = run.start + 1
+		const ls = starts[run.start] ?? 0
+		const le = ends[run.start] ?? 0
+		const baseLen = le - ls
+		while (run.end < count) {
+			const rs = starts[run.end] ?? 0
+			const re = ends[run.end] ?? 0
+			if (re - rs !== baseLen) break
+			let equal = true
+			for (let k = 0; k < baseLen; k += 1) {
+				if (text.charCodeAt(ls + k) !== text.charCodeAt(rs + k)) {
+					equal = false
+					break
+				}
 			}
-			const cursor = { offset: onset + period * 3 }
-			while (
-				cursor.offset + period <= text.length &&
-				text.slice(cursor.offset, cursor.offset + period) === gram
-			) {
-				cursor.offset += period
+			if (!equal) break
+			run.end += 1
+		}
+		const span = run.end - run.start
+		if (span >= REPETITION_RUN_LIMIT && (alnum[run.start] ?? 0) === 1) {
+			return {
+				form: 'run',
+				onset: ls,
+				period: 1,
+				span,
+				preview: text.slice(ls, le),
 			}
-			const span = cursor.offset - onset
-			if (span >= REPETITION_SPAN_LIMIT) {
-				return { kind: 'cycle', onset, period, span, preview: gram.slice(0, 48) }
+		}
+		run.start = run.end
+	}
+	const maxPeriod = Math.min(REPETITION_PERIOD_LIMIT, Math.floor(count / 3))
+	for (let period = 3; period <= maxPeriod; period += 1) {
+		const minUnits = Math.max(REPETITION_SPAN_LIMIT, period * 3)
+		for (let onset = 0; onset + minUnits <= count; onset += 1) {
+			let matchedTriple = true
+			for (let k = 0; k < period; k += 1) {
+				const as = starts[onset + k] ?? 0
+				const ae = ends[onset + k] ?? 0
+				const alen = ae - as
+				const bs = starts[onset + period + k] ?? 0
+				const be = ends[onset + period + k] ?? 0
+				const cs = starts[onset + period * 2 + k] ?? 0
+				const ce = ends[onset + period * 2 + k] ?? 0
+				if (be - bs !== alen || ce - cs !== alen) {
+					matchedTriple = false
+					break
+				}
+				for (let j = 0; j < alen; j += 1) {
+					const code = text.charCodeAt(as + j)
+					if (text.charCodeAt(bs + j) !== code || text.charCodeAt(cs + j) !== code) {
+						matchedTriple = false
+						break
+					}
+				}
+				if (!matchedTriple) break
+			}
+			if (!matchedTriple) continue
+			let hasAlnum = false
+			let uniform = true
+			const firstStart = starts[onset] ?? 0
+			const firstLen = (ends[onset] ?? 0) - firstStart
+			for (let k = 0; k < period; k += 1) {
+				if ((alnum[onset + k] ?? 0) === 1) hasAlnum = true
+				if (k > 0 && uniform) {
+					const ks = starts[onset + k] ?? 0
+					const klen = (ends[onset + k] ?? 0) - ks
+					if (klen !== firstLen) {
+						uniform = false
+					} else {
+						for (let j = 0; j < firstLen; j += 1) {
+							if (text.charCodeAt(firstStart + j) !== text.charCodeAt(ks + j)) {
+								uniform = false
+								break
+							}
+						}
+					}
+				}
+			}
+			if (!hasAlnum || uniform) continue
+			const tail = { offset: onset + period * 3 }
+			while (tail.offset + period <= count) {
+				let matchesNext = true
+				for (let k = 0; k < period; k += 1) {
+					const as = starts[onset + k] ?? 0
+					const alen = (ends[onset + k] ?? 0) - as
+					const ts = starts[tail.offset + k] ?? 0
+					const tlen = (ends[tail.offset + k] ?? 0) - ts
+					if (tlen !== alen) {
+						matchesNext = false
+						break
+					}
+					for (let j = 0; j < alen; j += 1) {
+						if (text.charCodeAt(as + j) !== text.charCodeAt(ts + j)) {
+							matchesNext = false
+							break
+						}
+					}
+					if (!matchesNext) break
+				}
+				if (!matchesNext) break
+				tail.offset += period
+			}
+			const span = tail.offset - onset
+			if (span < REPETITION_SPAN_LIMIT) continue
+			const gramStart = starts[onset] ?? 0
+			const gramEnd = ends[onset + period - 1] ?? gramStart
+			const gram = text.slice(gramStart, gramEnd)
+			if (gram.includes('|') && !gram.includes('\n')) {
+				let spanAlnum = 0
+				for (let idx = onset; idx < tail.offset; idx += 1) {
+					if ((alnum[idx] ?? 0) === 1) spanAlnum += 1
+				}
+				if (spanAlnum < REPETITION_RUN_LIMIT || span <= REPETITION_PERIOD_LIMIT * 2) continue
+			}
+			const previewEnd = ends[Math.min(onset + period - 1, onset + 47)] ?? gramEnd
+			return {
+				form: 'cycle',
+				onset: gramStart,
+				period,
+				span,
+				preview: text.slice(gramStart, previewEnd),
 			}
 		}
 	}

@@ -14,7 +14,7 @@ import {
 	requiredOption,
 	resolveOptions,
 } from '@orkestrel/contract'
-import { REPETITION_PERIOD_LIMIT } from '../constants.js'
+import { PROSE_OWED_LIMIT, REPETITION_PERIOD_LIMIT } from '../constants.js'
 import { InferError } from '../errors.js'
 import { scanRepetition } from '../helpers.js'
 import { isProseMaskState } from '../validators.js'
@@ -54,9 +54,11 @@ export class ProseMask implements MaskInterface<ProseMaskState> {
 	static readonly #flagKeyBrace = 2048
 	static readonly #flagColon = 4096
 	static readonly #flagColonBrace = 8192
+	static readonly #flagNestedKey = 16384
 	static readonly #tailLimit = REPETITION_PERIOD_LIMIT * 3
 	static readonly #decoder = new TextDecoder()
 	static readonly #visiblePattern = /[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u
+	static readonly #ignorablePattern = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]+/gu
 	static readonly #keyPattern = /"[^\r\n}"]*"\s*:|"\s*:/u
 	static readonly #vocabCache = new WeakMap<
 		TokenizerInterface,
@@ -71,6 +73,7 @@ export class ProseMask implements MaskInterface<ProseMaskState> {
 			readonly tick2Ids: readonly number[]
 			readonly keyIds: readonly number[]
 			readonly colonIds: readonly number[]
+			readonly nestedIds: readonly number[]
 		}
 	>()
 	static readonly #tokenInfo = new WeakMap<
@@ -104,6 +107,11 @@ export class ProseMask implements MaskInterface<ProseMaskState> {
 		quoted: false,
 		tail: '',
 	})
+	static readonly #owedLadder: readonly ProseMaskState[] = Object.freeze([
+		ProseMask.#owed,
+		ProseMask.#owed1,
+		ProseMask.#owed2,
+	])
 	static readonly #spent: ProseMaskState = Object.freeze({
 		key: 'spent:0:0',
 		accepted: true,
@@ -157,7 +165,7 @@ export class ProseMask implements MaskInterface<ProseMaskState> {
 	}
 
 	/**
-	 * Returns the initial `'owed'` state for a prose turn.
+	 * Returns the initial `'owed'` state for a prose turn (`key: 'owed:0:0'`).
 	 *
 	 * @returns The initial immutable prose mask state
 	 */
@@ -203,6 +211,7 @@ export class ProseMask implements MaskInterface<ProseMaskState> {
 						? vocab.tick1Ids
 						: vocab.openIds
 		for (const id of refused) logits[id] = Number.NEGATIVE_INFINITY
+		for (const id of vocab.nestedIds) logits[id] = Number.NEGATIVE_INFINITY
 		if (validated.depth > 0) {
 			for (const id of vocab.keyIds) logits[id] = Number.NEGATIVE_INFINITY
 			if (validated.quoted) {
@@ -224,30 +233,76 @@ export class ProseMask implements MaskInterface<ProseMaskState> {
 		const info = this.#infoFor(token)
 		if (validated.phase === 'owed' || validated.phase === 'owed1' || validated.phase === 'owed2') {
 			if (this.#refused.has(token) || (info.flags & ProseMask.#flagOpens) === 0) {
-				return validated.phase === 'owed' ? ProseMask.#owed1 : ProseMask.#owed2
+				const step =
+					validated.phase === 'owed' ? 0 : validated.phase === 'owed1' ? 1 : PROSE_OWED_LIMIT
+				return ProseMask.#owedLadder[Math.min(step + 1, PROSE_OWED_LIMIT)] ?? ProseMask.#owed2
 			}
-			const nextTail = info.text.slice(-ProseMask.#tailLimit)
-			if (scanRepetition(nextTail) !== undefined) return ProseMask.#spent
-			const [depth, quoted] = ProseMask.#stepDepthQuoted(0, false, info.text)
+			const rawBytes = this.#tokenizer.bytes(token)
+			const decoded = ProseMask.#decodeWithCarry([], rawBytes)
+			if (scanRepetition(decoded.text) !== undefined) return ProseMask.#spent
+			const nextTail = decoded.text.slice(-ProseMask.#tailLimit)
+			const stepped = ProseMask.#stepDepthQuoted(0, false, false, 0, '', decoded.text)
 			const nextPhase = ProseMask.#nextOpenPhase(info.flags)
-			return ProseMask.#makeState(nextPhase, depth, quoted, nextTail)
+			return ProseMask.#makeState(
+				nextPhase,
+				stepped.depth,
+				stepped.quoted,
+				stepped.inString,
+				stepped.held,
+				decoded.carry,
+				nextTail,
+			)
 		}
-		const nextTail = `${validated.tail}${info.text}`.slice(-ProseMask.#tailLimit)
-		if (scanRepetition(nextTail) !== undefined) return ProseMask.#spent
-		const [depth, quoted] = ProseMask.#stepDepthQuoted(validated.depth, validated.quoted, info.text)
+		const rawBytes = this.#tokenizer.bytes(token)
+		const decoded = ProseMask.#decodeWithCarry(validated.carry ?? [], rawBytes)
+		const combined = `${validated.tail}${decoded.text}`
+		if (scanRepetition(combined) !== undefined) return ProseMask.#spent
+		const nextTail = combined.slice(-ProseMask.#tailLimit)
+		const stepped = ProseMask.#stepDepthQuoted(
+			validated.depth,
+			validated.quoted,
+			validated.string === true,
+			validated.held ?? 0,
+			validated.tail,
+			decoded.text,
+		)
 		if (validated.phase === 'brace' && (info.flags & ProseMask.#flagVisible) === 0) {
-			return ProseMask.#makeState('brace', depth, quoted, nextTail)
+			return ProseMask.#makeState(
+				'brace',
+				stepped.depth,
+				stepped.quoted,
+				stepped.inString,
+				stepped.held,
+				decoded.carry,
+				nextTail,
+			)
 		}
 		if (validated.phase === 'tick1' && (info.flags & ProseMask.#flagStartsTick) !== 0) {
 			if (
 				(info.flags & ProseMask.#flagEndsDoubleTick) !== 0 ||
 				(info.flags & ProseMask.#flagEndsTick) !== 0
 			) {
-				return ProseMask.#makeState('tick2', depth, quoted, nextTail)
+				return ProseMask.#makeState(
+					'tick2',
+					stepped.depth,
+					stepped.quoted,
+					stepped.inString,
+					stepped.held,
+					decoded.carry,
+					nextTail,
+				)
 			}
 		}
 		const nextPhase = ProseMask.#nextOpenPhase(info.flags)
-		return ProseMask.#makeState(nextPhase, depth, quoted, nextTail)
+		return ProseMask.#makeState(
+			nextPhase,
+			stepped.depth,
+			stepped.quoted,
+			stepped.inString,
+			stepped.held,
+			decoded.carry,
+			nextTail,
+		)
 	}
 
 	/**
@@ -310,6 +365,9 @@ export class ProseMask implements MaskInterface<ProseMaskState> {
 		for (const id of refused) {
 			words[id >>> 5] = (words[id >>> 5] ?? 0) & ~(1 << (id & 31))
 		}
+		for (const id of vocab.nestedIds) {
+			words[id >>> 5] = (words[id >>> 5] ?? 0) & ~(1 << (id & 31))
+		}
 		if (validated.depth > 0) {
 			for (const id of vocab.keyIds) {
 				words[id >>> 5] = (words[id >>> 5] ?? 0) & ~(1 << (id & 31))
@@ -358,6 +416,7 @@ export class ProseMask implements MaskInterface<ProseMaskState> {
 		readonly tick2Ids: readonly number[]
 		readonly keyIds: readonly number[]
 		readonly colonIds: readonly number[]
+		readonly nestedIds: readonly number[]
 	} {
 		const cached = ProseMask.#vocabCache.get(this.#tokenizer)
 		if (cached !== undefined && cached.length === length) return cached
@@ -370,6 +429,7 @@ export class ProseMask implements MaskInterface<ProseMaskState> {
 		const tick2Ids: number[] = []
 		const keyIds: number[] = []
 		const colonIds: number[] = []
+		const nestedIds: number[] = []
 		for (let id = 0; id < length; id += 1) {
 			const entry =
 				cached !== undefined && id < cached.length
@@ -378,6 +438,7 @@ export class ProseMask implements MaskInterface<ProseMaskState> {
 			flags[id] = entry
 			if ((entry & ProseMask.#flagRefuseOwed) !== 0) owedIds.push(id)
 			if ((entry & ProseMask.#flagOpens) === 0) owed2Ids.push(id)
+			if ((entry & ProseMask.#flagNestedKey) !== 0) nestedIds.push(id)
 			if ((entry & ProseMask.#flagJsonStart) !== 0) {
 				openIds.push(id)
 				braceIds.push(id)
@@ -402,6 +463,7 @@ export class ProseMask implements MaskInterface<ProseMaskState> {
 			tick2Ids: Object.freeze(tick2Ids),
 			keyIds: Object.freeze(keyIds),
 			colonIds: Object.freeze(colonIds),
+			nestedIds: Object.freeze(nestedIds),
 		}
 		ProseMask.#vocabCache.set(this.#tokenizer, built)
 		return built
@@ -412,34 +474,166 @@ export class ProseMask implements MaskInterface<ProseMaskState> {
 		phase: 'open' | 'brace' | 'tick1' | 'tick2',
 		depth: number,
 		quoted: boolean,
+		inString: boolean,
+		held: number,
+		carry: readonly number[],
 		tail: string,
 	): ProseMaskState {
+		const baseKey = `${phase}:${depth}:${quoted ? '1' : '0'}`
+		const hasExtra = inString || held > 0 || carry.length > 0
 		return Object.freeze({
-			key: `${phase}:${depth}:${quoted ? '1' : '0'}`,
+			key: hasExtra ? `${baseKey}:${inString ? '1' : '0'}:${held}:${carry.join(',')}` : baseKey,
 			accepted: true,
 			free: false,
 			phase,
 			depth,
 			quoted,
 			tail,
+			...(inString ? { string: true } : {}),
+			...(held > 0 ? { held } : {}),
+			...(carry.length > 0 ? { carry: Object.freeze([...carry]) } : {}),
 		})
 	}
 
-	// Tracks unclosed `{` depth and whether the last visible character is `"`.
+	// Decodes `carry + raw` without emitting U+FFFD for valid incomplete trailing UTF-8 sequences.
+	static #decodeWithCarry(
+		carry: readonly number[],
+		raw: Uint8Array,
+	): { readonly text: string; readonly carry: readonly number[] } {
+		if (carry.length === 0 && raw.length === 0) return { text: '', carry: [] }
+		const merged = new Uint8Array(carry.length + raw.length)
+		for (let i = 0; i < carry.length; i += 1) merged[i] = carry[i] ?? 0
+		merged.set(raw, carry.length)
+		let split = merged.length
+		for (let back = 1; back <= 3 && back <= merged.length; back += 1) {
+			const pos = merged.length - back
+			const lead = merged[pos] ?? 0
+			if (lead >= 0x80 && lead <= 0xbf) continue
+			const needed =
+				lead >= 0xc2 && lead <= 0xdf
+					? 2
+					: lead >= 0xe0 && lead <= 0xef
+						? 3
+						: lead >= 0xf0 && lead <= 0xf4
+							? 4
+							: 0
+			if (needed > back) split = pos
+			break
+		}
+		const complete = merged.subarray(0, split)
+		const tail = split < merged.length ? Array.from(merged.subarray(split)) : []
+		return { text: ProseMask.#decoder.decode(complete), carry: tail }
+	}
+
+	// Tracks unclosed `{` depth, string/escape state inside `{`, held `}` closes, and trailing `"`.
 	static #stepDepthQuoted(
 		depth: number,
 		quoted: boolean,
+		inString: boolean,
+		held: number,
+		priorTail: string,
 		text: string,
-	): readonly [number, boolean] {
-		const state = { depth, quoted }
+	): {
+		readonly depth: number
+		readonly quoted: boolean
+		readonly inString: boolean
+		readonly held: number
+	} {
+		let trailingSlashes = 0
+		for (let i = priorTail.length - 1; i >= 0 && priorTail.charCodeAt(i) === 0x5c; i -= 1) {
+			trailingSlashes += 1
+		}
+		const state = {
+			depth,
+			quoted,
+			inString: depth > 0 && inString,
+			held: depth > 0 && inString ? held : 0,
+			escaped: trailingSlashes % 2 === 1,
+		}
 		for (const ch of text) {
-			if (ch === '{') state.depth += 1
-			else if (ch === '}' && state.depth > 0) state.depth -= 1
+			if (state.escaped) {
+				state.escaped = false
+				if (ProseMask.#visiblePattern.test(ch)) state.quoted = false
+				continue
+			}
+			if (ch === '\\') {
+				state.escaped = true
+				if (ProseMask.#visiblePattern.test(ch)) state.quoted = false
+				continue
+			}
+			if (ch === '\r' || ch === '\n') {
+				if (state.inString) {
+					state.depth = Math.max(0, state.depth - state.held)
+					state.inString = false
+					state.held = 0
+				}
+				continue
+			}
+			if (state.depth > 0 && ch === '"') {
+				state.inString = !state.inString
+				if (!state.inString) state.held = 0
+				state.quoted = true
+				continue
+			}
+			if (ch === '{') {
+				if (!state.inString) state.depth += 1
+				state.quoted = false
+				continue
+			}
+			if (ch === '}') {
+				if (state.inString) {
+					state.held += 1
+				} else if (state.depth > 0) {
+					state.depth -= 1
+				}
+				state.quoted = false
+				continue
+			}
 			if (ProseMask.#visiblePattern.test(ch)) {
 				state.quoted = ch === '"'
 			}
 		}
-		return [state.depth, state.quoted]
+		if (state.depth === 0) {
+			state.inString = false
+			state.held = 0
+		}
+		return {
+			depth: state.depth,
+			quoted: state.quoted,
+			inString: state.inString,
+			held: state.held,
+		}
+	}
+
+	// Returns true when one token opens a `{` and completes a JSON key/colon pattern while inside `{`.
+	static #hasNestedKeyPattern(cleaned: string): boolean {
+		let depth = 0
+		let escaped = false
+		let segStart = -1
+		for (let i = 0; i < cleaned.length; i += 1) {
+			const ch = cleaned.charAt(i)
+			if (escaped) {
+				escaped = false
+				continue
+			}
+			if (ch === '\\') {
+				escaped = true
+				continue
+			}
+			if (ch === '{') {
+				depth += 1
+				if (depth === 1) segStart = i + 1
+				continue
+			}
+			if (ch === '}' && depth > 0) {
+				if (segStart >= 0 && ProseMask.#keyPattern.test(cleaned.slice(segStart, i))) {
+					return true
+				}
+				depth -= 1
+				if (depth === 0) segStart = -1
+			}
+		}
+		return depth > 0 && segStart >= 0 && ProseMask.#keyPattern.test(cleaned.slice(segStart))
 	}
 
 	// Maps trailing delimiter flags to the next open-phase name.
@@ -452,21 +646,23 @@ export class ProseMask implements MaskInterface<ProseMaskState> {
 
 	// Classifies one decoded token piece into compact refusal and transition flags.
 	static #classifyText(text: string): number {
-		const visible = ProseMask.#visiblePattern.test(text)
-		const trimmedStart = text.trimStart()
-		const trimmedEnd = text.trimEnd()
-		const hasJsonStart = text.includes('{"') || text.includes('```')
+		const cleaned = text.replace(ProseMask.#ignorablePattern, '')
+		const visible = ProseMask.#visiblePattern.test(cleaned)
+		const trimmedStart = cleaned.trimStart()
+		const trimmedEnd = cleaned.trimEnd()
+		const hasJsonStart = cleaned.includes('{"') || cleaned.includes('```')
+		const hasNestedKey = ProseMask.#hasNestedKeyPattern(cleaned)
 		const startsDelim =
 			trimmedStart.startsWith('{') || trimmedStart.startsWith('[') || trimmedStart.startsWith('`')
-		const refuseOwed = startsDelim || hasJsonStart
+		const refuseOwed = startsDelim || hasJsonStart || hasNestedKey
 		const opens = visible && !refuseOwed
 		const startsQuote = trimmedStart.startsWith('"')
 		const endsBrace = trimmedEnd.endsWith('{')
-		const startsDoubleTick = text.startsWith('``')
-		const startsTick = text.startsWith('`')
-		const endsDoubleTick = text.endsWith('``')
-		const endsTick = text.endsWith('`') && !endsDoubleTick
-		const hasKeyPattern = ProseMask.#keyPattern.test(text)
+		const startsDoubleTick = cleaned.startsWith('``')
+		const startsTick = cleaned.startsWith('`')
+		const endsDoubleTick = cleaned.endsWith('``')
+		const endsTick = cleaned.endsWith('`') && !endsDoubleTick
+		const hasKeyPattern = ProseMask.#keyPattern.test(cleaned)
 		const keyEnd = hasKeyPattern && !endsBrace
 		const keyBrace = hasKeyPattern && endsBrace
 		const startsColon = !hasKeyPattern && trimmedStart.startsWith(':')
@@ -486,7 +682,8 @@ export class ProseMask implements MaskInterface<ProseMaskState> {
 			(keyEnd ? ProseMask.#flagKeyEnd : 0) |
 			(keyBrace ? ProseMask.#flagKeyBrace : 0) |
 			(colon ? ProseMask.#flagColon : 0) |
-			(colonBrace ? ProseMask.#flagColonBrace : 0)
+			(colonBrace ? ProseMask.#flagColonBrace : 0) |
+			(hasNestedKey ? ProseMask.#flagNestedKey : 0)
 		)
 	}
 }

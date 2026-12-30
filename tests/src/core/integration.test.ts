@@ -1,10 +1,13 @@
+import { createLogicalReasoner, createReason } from '@orkestrel/reason'
 import {
+	buildMatrixDefinition,
 	filterMatrixDistinct,
 	renderMatrixFindings,
 	requireValue,
 	scanMatrix,
 	scanMatrixCases,
 	scanMatrixIdle,
+	scanMatrixReason,
 	scanMatrixSilent,
 	scanMatrixSpoken,
 	scanMatrixTransitions,
@@ -301,6 +304,11 @@ describe('provider decision matrix', () => {
 			expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'slot'))).toBe('')
 			expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'deltas'))).toBe('')
 			expect(renderMatrixFindings(scanMatrixIdle(matrix, subjects))).toBe('')
+			const reasonEngine = createReason({ reasoners: [createLogicalReasoner()] })
+			expect(buildMatrixDefinition(matrix, 'today').rules).toHaveLength(15)
+			expect(renderMatrixFindings(scanMatrixReason(matrix, subjects, reasonEngine, 'today'))).toBe(
+				'',
+			)
 		},
 	)
 

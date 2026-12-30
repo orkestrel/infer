@@ -135,6 +135,8 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 	readonly #timeout: number
 	readonly #scope = new AbortController()
 	readonly #listener: (event: MessageEvent) => void
+	readonly #destroyListener: (event: MessageEvent) => void
+	#destroyId: number | undefined
 	readonly #calls = new Map<number, ForwardCall>()
 	readonly #images = new Set<Digest>()
 	readonly #pageOrder = new Map<number, ArrayBuffer>()
@@ -227,6 +229,7 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 			)
 		}
 		this.#listener = this.#receive.bind(this)
+		this.#destroyListener = this.#receiveDestroy.bind(this)
 		port.addEventListener('message', this.#listener)
 		port.start?.()
 		if (signal === undefined) return
@@ -824,8 +827,11 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 		this.#calls.clear()
 		this.#clear()
 		this.#images.clear()
+		this.#port.removeEventListener?.('message', this.#listener)
 		try {
 			if (live) {
+				this.#destroyId = this.#count + 1
+				this.#port.addEventListener('message', this.#destroyListener)
 				const call = this.#post('destroy', {}, () => undefined, [])
 				const deadline = AbortSignal.timeout(this.#timeout)
 				await Promise.race([
@@ -836,8 +842,9 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 				])
 			}
 		} finally {
+			this.#destroyId = undefined
+			this.#port.removeEventListener?.('message', this.#destroyListener)
 			this.#scope.abort()
-			this.#port.removeEventListener?.('message', this.#listener)
 			this.#port.close?.()
 			for (const call of this.#calls.values()) call.reply.reject(failure)
 			this.#calls.clear()
@@ -945,6 +952,7 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 	// Reads one message from the worker: a progress reply runs its request's check, a value or fault
 	// reply settles its request, and a message outside the protocol fails the forward.
 	#receive(event: MessageEvent): void {
+		if (this.#destroyed) return
 		const message: unknown = event.data
 		if (!isForwardReply(message)) {
 			this.#fail(
@@ -962,6 +970,24 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 			return
 		}
 		this.#progress(call, message.id)
+	}
+
+	// Resolves only the in-flight destroy acknowledgment while rejecting no state and raising no fault.
+	#receiveDestroy(event: MessageEvent): void {
+		const target = this.#destroyId
+		if (target === undefined) return
+		const message: unknown = event.data
+		if (!isRecord(message) || message['id'] !== target) return
+		const outcome = message['outcome']
+		if (outcome !== 'value' && outcome !== 'fault') return
+		const call = this.#calls.get(target)
+		if (call === undefined) return
+		this.#calls.delete(target)
+		call.reply.resolve(
+			isForwardReply(message) && (message.outcome === 'value' || message.outcome === 'fault')
+				? message
+				: { id: target, outcome: 'value' },
+		)
 	}
 
 	// Runs a request's check on a progress reply; on its first throw, records the error and stops
@@ -1014,13 +1040,19 @@ export class PortForward implements SelectForwardInterface, BatchForwardInterfac
 	// Rejects every request in flight with a worker's failure, which later commands then reject with,
 	// or with the DESTROYED code once the forward is destroyed.
 	#fail(error: InferError): void {
-		if (!this.#destroyed && this.#failure === undefined) this.#failure = error
-		const failure = this.#destroyed
-			? new InferError('The port forward has been destroyed.', { code: 'DESTROYED' })
-			: error
+		if (this.#destroyed) {
+			for (const [id, call] of this.#calls) {
+				this.#calls.delete(id)
+				call.reply.reject(
+					new InferError('The port forward has been destroyed.', { code: 'DESTROYED' }),
+				)
+			}
+			return
+		}
+		if (this.#failure === undefined) this.#failure = error
 		for (const [id, call] of this.#calls) {
 			this.#calls.delete(id)
-			call.reply.reject(failure)
+			call.reply.reject(error)
 		}
 	}
 }

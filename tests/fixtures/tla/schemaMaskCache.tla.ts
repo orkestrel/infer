@@ -1,64 +1,96 @@
-// Model: SchemaMask shared WeakMap forced cache across vocab=0 -> vocab=32 rebind and forcedEnabled guard
-// Traces:
-// - src/core/masks/SchemaMask.ts (SchemaMask.force, #bindSharedCaches, #indexVocabulary, bitset)
-//
-// Bounds:
-// - 2 SchemaMask instances sharing (tokenizer, grammar): forced=true and forced=false
-// - Vocabulary transitions from unindexed (0) to indexed (32)
-
-const UNFORCED_ENABLED = false
+// Traces: src/core/masks/SchemaMask.ts:440-475
+// Traces: src/core/masks/SchemaMask.ts:477-503
+// Traces: src/core/masks/SchemaMask.ts:505-589
 
 interface SchemaMaskCacheState {
 	mForcedVocab: 0 | 32
-	boundSlot: 0 | 32
-	slot0Val: 'empty' | 'stale'
-	slot32Val: 'empty' | 'v32' | 'stale'
+	mForcedCompact: 'c0' | 'c1'
+	mForcedEnabled: boolean
+	mUnforcedEnabled: boolean
+	boundSlot: 'v0c0' | 'v32c0' | 'v32c1'
+	slotV0C0: 'empty' | 'stale'
+	slotV32C0: 'empty' | 'v32c0' | 'stale'
+	slotV32C1: 'empty' | 'v32c1' | 'stale'
 	unforcedReturnedTokens: boolean
 	forcedServedStaleUnindexed: boolean
+	compactSlotMismatch: boolean
 }
 
 const state: SchemaMaskCacheState = {
 	mForcedVocab: 0,
-	boundSlot: 0,
-	slot0Val: 'empty',
-	slot32Val: 'empty',
+	mForcedCompact: 'c0',
+	mForcedEnabled: true,
+	mUnforcedEnabled: false,
+	boundSlot: 'v0c0',
+	slotV0C0: 'empty',
+	slotV32C0: 'empty',
+	slotV32C1: 'empty',
 	unforcedReturnedTokens: false,
 	forcedServedStaleUnindexed: false,
+	compactSlotMismatch: false,
 }
 
 export function forceBeforeIndex(): void {
-	if (state.mForcedVocab !== 0) return
-	if (state.slot0Val === 'empty') {
-		state.slot0Val = 'stale'
+	if (!state.mForcedEnabled || state.mForcedVocab !== 0) return
+	if (state.slotV0C0 === 'empty') {
+		state.slotV0C0 = 'stale'
 	}
 }
 
-export function indexForcedAt32(): void {
+export function indexForcedAt32(compact: 'c0' | 'c1'): void {
 	if (state.mForcedVocab === 32) return
 	state.mForcedVocab = 32
-	state.boundSlot = 32
+	state.mForcedCompact = compact
+	state.boundSlot = compact === 'c1' ? 'v32c1' : 'v32c0'
 }
 
 export function forceAt32(): void {
-	if (state.mForcedVocab !== 32) return
-	const cached = state.boundSlot === 0 ? state.slot0Val : state.slot32Val
+	if (!state.mForcedEnabled || state.mForcedVocab !== 32) return
+	const cached =
+		state.boundSlot === 'v0c0'
+			? state.slotV0C0
+			: state.boundSlot === 'v32c0'
+				? state.slotV32C0
+				: state.slotV32C1
 	if (cached === 'stale') {
 		state.forcedServedStaleUnindexed = true
 		return
 	}
+	if (state.mForcedCompact === 'c0' && state.boundSlot !== 'v32c0') {
+		state.compactSlotMismatch = true
+		return
+	}
+	if (state.mForcedCompact === 'c1' && state.boundSlot !== 'v32c1') {
+		state.compactSlotMismatch = true
+		return
+	}
 	if (cached === 'empty') {
-		if (state.boundSlot === 0) state.slot0Val = 'stale'
-		else state.slot32Val = 'v32'
+		if (state.boundSlot === 'v32c0') state.slotV32C0 = 'v32c0'
+		else if (state.boundSlot === 'v32c1') state.slotV32C1 = 'v32c1'
 	}
 }
 
 export function forceOnUnforced(): void {
-	if (!UNFORCED_ENABLED) return
-	if (state.slot32Val === 'v32' || state.slot0Val === 'stale') {
+	if (!state.mUnforcedEnabled) return
+	if (state.slotV32C0 === 'v32c0' || state.slotV32C1 === 'v32c1' || state.slotV0C0 === 'stale') {
 		state.unforcedReturnedTokens = true
 	}
 }
 
+export function disableForcedFlag(): void {
+	if (!state.mForcedEnabled) return
+	state.mForcedEnabled = false
+}
+
+export function enableUnforcedCheck(): void {
+	if (state.mUnforcedEnabled) return
+	state.mUnforcedEnabled = false
+}
+
 export function schemaMaskCacheCoherent(): boolean {
 	return !state.unforcedReturnedTokens && !state.forcedServedStaleUnindexed
+}
+
+export function compactCacheIsolated(): boolean {
+	return !state.compactSlotMismatch
 }

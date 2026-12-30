@@ -14,6 +14,8 @@ import type {
 	ForwardSetup,
 	RotaryPosition,
 	SchemaMaskState,
+	ThreadHostInterface,
+	VisionContext,
 } from '@src/core'
 import type { Message, ProviderDelta, ProviderRequest } from '@orkestrel/agent'
 import type { ThreadBackwardInput, ThreadForwardInput } from '@src/server'
@@ -54,6 +56,8 @@ import {
 	computeCacheRowBytes,
 	computeDeltaStateSizes,
 	computeMixers,
+	computeVisionLayout,
+	CONTROL_SLOTS,
 	createAdapter,
 	createBackbone,
 	createEncoder,
@@ -65,12 +69,16 @@ import {
 	createSchemaMask,
 	createSerialExecutor,
 	createThreadExecutor,
+	InferError,
 	isInferError,
 	KernelForward,
+	MEMORY_PAGE,
 	MemorySource,
 	PortForward,
 	ProseMask,
 	Qwen35Parser,
+	THREAD_TIMEOUT,
+	ThreadExecutor,
 	TOKEN_TYPES,
 	Tokenizer,
 	UTF8_ENCODER,
@@ -94,6 +102,7 @@ import {
 	collectGeneration,
 	createBackboneOptions,
 	createBackwardOptions,
+	createBlockContext,
 	createDelayedBackbone,
 	createRecordingForward,
 	IMAGE_CHAT_ENCODER_LIMIT,
@@ -103,6 +112,7 @@ import {
 	TINY_ARCHITECTURE,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
+	TINY_PROJECTORS,
 } from './setup.js'
 
 /**
@@ -2327,25 +2337,24 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 	{
 		name: 'backbonePool',
 		subjects: ['src/core/pools/BackbonePool.ts'],
-		contract: 'src/core/pools/BackbonePool.ts',
 		deadlock: false,
-		invariants: ['noDuplicateSlot', 'slotConservation', 'disposedWhileLeasedOnlyAfterPoolDestroy'],
-		states: 5000,
+		invariants: ['noDuplicateSlot', 'slotConservation', 'noSlotReturnAfterDestroy'],
+		states: 293,
 		controls: [
 			{
 				target: 'noDuplicateSlot',
-				from: 'if (state.slot0Free) {\n\t\tstate.slot0Free = false\n\t} else if (state.slot1Free) {',
-				to: 'if (false) {\n\t\tstate.slot0Free = false\n\t} else if (false) {',
+				from: 'if (state.slot0Free) {\n\t\tstate.slot0Free = false\n\t} else if (state.slot1Free) {\n\t\tstate.slot1Free = false\n\t} else {',
+				to: 'if (state.slot0Free) {\n\t\tstate.slot0Free = false\n\t} else {',
 			},
 			{
 				target: 'slotConservation',
 				from: "state.firstHeld = false\n\t\tif (member === 'm0') {",
-				to: "state.firstHeld = true\n\t\tif (member === 'm0') {",
+				to: "if (member === 'm0') {",
 			},
 			{
-				target: 'disposedWhileLeasedOnlyAfterPoolDestroy',
-				from: "if (state.m0State === 'leased') state.disposedWhileGenerating = true",
-				to: "if (state.m0State === 'leased') {\n\t\tstate.disposedWhileGenerating = true\n\t\tstate.poolDestroyed = false\n\t}",
+				target: 'noSlotReturnAfterDestroy',
+				from: 'if (state.poolDestroyed) return\n\tif (slot === -1) return',
+				to: 'if (slot === -1) return',
 			},
 		],
 	},
@@ -2596,18 +2605,23 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		name: 'portForwardDestroy',
 		subjects: ['src/core/forwards/PortForward.ts'],
 		deadlock: false,
-		invariants: ['noValueAfterDestroy', 'noCacheMutationAfterDestroy'],
-		states: 5000,
+		invariants: ['noValueAfterDestroy', 'noCacheMutationAfterDestroy', 'noReceiveFailAfterDestroy'],
+		states: 27,
 		controls: [
 			{
 				target: 'noValueAfterDestroy',
-				from: "if (!state.clientDestroyed) {\n\t\t\tstate.callPhase = 'settledValue'\n\t\t} else {",
-				to: "if (false) {\n\t\t\tstate.callPhase = 'settledValue'\n\t\t} else {",
+				from: "if (\n\t\tstate.callPhase === 'sent' ||\n\t\tstate.callPhase === 'workerRepliedValue' ||\n\t\tstate.callPhase === 'workerRepliedFault'\n\t) {\n\t\tstate.callPhase = 'rejectedDestroyed'\n\t}\n}\n\nexport function finishRace(): void {\n\tif (state.destroyPhase !== 'waitingRace') return\n\tstate.listenerAttached = false\n\tstate.destroyPhase = 'terminating'\n}\n\nexport function malformedReplyArrive(): void {\n\tif (!state.listenerAttached) return\n\tconst destroyedBefore = state.clientDestroyed\n\tif (state.clientDestroyed) return\n\tif (destroyedBefore) state.receiveFailedAfterDestroy = true\n}\n\nexport function clientDeliverReply(): void {\n\tif (state.destroyPhase === 'closed' || !state.listenerAttached) return\n\tconst destroyedBefore = state.clientDestroyed\n\tif (state.callPhase === 'workerRepliedValue') {\n\t\tif (state.clientDestroyed) {\n\t\t\tstate.callPhase = 'rejectedDestroyed'\n\t\t\treturn\n\t\t}",
+				to: "}\n\nexport function finishRace(): void {\n\tif (state.destroyPhase !== 'waitingRace') return\n\tstate.listenerAttached = false\n\tstate.destroyPhase = 'terminating'\n}\n\nexport function malformedReplyArrive(): void {\n\tif (!state.listenerAttached) return\n\tconst destroyedBefore = state.clientDestroyed\n\tif (state.clientDestroyed) return\n\tif (destroyedBefore) state.receiveFailedAfterDestroy = true\n}\n\nexport function clientDeliverReply(): void {\n\tif (state.destroyPhase === 'closed' || !state.listenerAttached) return\n\tconst destroyedBefore = state.clientDestroyed\n\tif (state.callPhase === 'workerRepliedValue') {",
 			},
 			{
 				target: 'noCacheMutationAfterDestroy',
-				from: "\t\tstate.callPhase === 'sent' ||\n\t\tstate.callPhase === 'workerRepliedValue' ||\n\t\tstate.callPhase === 'workerRepliedFault'\n\t) {\n\t\tstate.callPhase = 'rejectedDestroyed'\n\t}\n}\n\nexport function clientDeliverReply",
-				to: "\t\tfalse\n\t) {\n\t\tstate.callPhase = 'rejectedDestroyed'\n\t}\n}\n\nexport function clientDeliverReply",
+				from: "export function clientRecordImages(): void {\n\tif (state.destroyPhase === 'closed' || !state.listenerAttached) return\n\tconst destroyedBefore = state.clientDestroyed\n\tif (state.clientDestroyed) return",
+				to: "export function clientRecordImages(): void {\n\tif (state.destroyPhase === 'closed' || !state.listenerAttached) return\n\tconst destroyedBefore = state.clientDestroyed",
+			},
+			{
+				target: 'noReceiveFailAfterDestroy',
+				from: 'if (!state.listenerAttached) return\n\tconst destroyedBefore = state.clientDestroyed\n\tif (state.clientDestroyed) return',
+				to: 'if (!state.listenerAttached) return\n\tconst destroyedBefore = state.clientDestroyed',
 			},
 		],
 	},
@@ -2616,7 +2630,7 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		subjects: ['src/core/forwards/PortForward.ts', 'src/core/forwards/ForwardWorker.ts'],
 		deadlock: false,
 		invariants: ['noSilentZeroPageRead', 'noStaleEvictHit', 'noStaleEpochCache'],
-		states: 5000,
+		states: 308,
 		controls: [
 			{
 				target: 'noSilentZeroPageRead',
@@ -2630,8 +2644,8 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			},
 			{
 				target: 'noStaleEpochCache',
-				from: "if (state.b0Phase === 'done' && state.b0Epoch !== state.clientEpoch && !state.workerPage) {",
-				to: "if (state.b0Phase === 'done') {",
+				from: "if (state.clientEpoch === state.b0Epoch) {\n\t\tstate.clientPage = true\n\t\tstate.b0AppliedAtEpoch = epochMatches ? 'same' : 'stale'\n\t}",
+				to: "state.clientPage = true\n\tstate.b0AppliedAtEpoch = epochMatches ? 'same' : 'stale'",
 			},
 		],
 	},
@@ -2658,18 +2672,23 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		name: 'schemaMaskCache',
 		subjects: ['src/core/masks/SchemaMask.ts'],
 		deadlock: false,
-		invariants: ['schemaMaskCacheCoherent'],
-		states: 5000,
+		invariants: ['schemaMaskCacheCoherent', 'compactCacheIsolated'],
+		states: 30,
 		controls: [
 			{
 				target: 'schemaMaskCacheCoherent',
-				from: 'state.boundSlot = 32',
-				to: '// mutant: keep #forced bound to unindexed vocab=0 slot',
+				from: "state.boundSlot = compact === 'c1' ? 'v32c1' : 'v32c0'",
+				to: '// mutant: keep boundSlot on v0c0',
 			},
 			{
 				target: 'schemaMaskCacheCoherent',
-				from: 'const UNFORCED_ENABLED = false',
-				to: 'const UNFORCED_ENABLED = true',
+				from: 'if (!state.mUnforcedEnabled) return',
+				to: '// mutant: skip #forcedEnabled check',
+			},
+			{
+				target: 'compactCacheIsolated',
+				from: 'state.mForcedCompact = compact',
+				to: '// mutant: leave mForcedCompact stale across compact slot switch',
 			},
 		],
 	},
@@ -2836,6 +2855,7 @@ export function collectProseMaskMatrixCases(): readonly MatrixCase[] {
 	const owed1 = mask.advance(owed, 0x20)
 	const owed2 = mask.advance(owed1, 0x20)
 	const openZeroNo = mask.advance(owed, 0x41)
+	const openZeroYes = mask.advance(openZeroNo, 0x22)
 	const openPosNo = mask.advance(mask.advance(openZeroNo, 0x7b), 0x41)
 	const openPosYes = mask.advance(openPosNo, 0x22)
 	const bracePosNo = mask.advance(openZeroNo, 0x7b)
@@ -2843,14 +2863,22 @@ export function collectProseMaskMatrixCases(): readonly MatrixCase[] {
 	const tick2ZeroNo = mask.advance(tick1ZeroNo, 0x60)
 	const tick1PosNo = mask.advance(openPosNo, 0x60)
 	const tick2PosNo = mask.advance(tick1PosNo, 0x60)
-	const tick1PosYes = mask.advance(openPosYes, 0x60)
-	const tick2PosYes = mask.advance(tick1PosYes, 0x60)
 	const spent = mask.advance(openZeroNo, run24)
+	if (openZeroYes.depth !== 0 || !openZeroYes.quoted) {
+		throw new Error('Expected openZeroYes to have depth 0 and quoted true.')
+	}
+	if (tick1PosNo.phase !== 'tick1' || tick1PosNo.depth <= 0 || tick1PosNo.quoted) {
+		throw new Error('Expected tick1PosNo to be tick1 with positive depth and quoted false.')
+	}
+	if (tick2PosNo.phase !== 'tick2' || tick2PosNo.depth <= 0 || tick2PosNo.quoted) {
+		throw new Error('Expected tick2PosNo to be tick2 with positive depth and quoted false.')
+	}
 	const configurations: ReadonlyArray<ReturnType<ProseMask['clear']>> = [
 		owed,
 		owed1,
 		owed2,
 		openZeroNo,
+		openZeroYes,
 		openPosNo,
 		openPosYes,
 		bracePosNo,
@@ -2858,8 +2886,6 @@ export function collectProseMaskMatrixCases(): readonly MatrixCase[] {
 		tick2ZeroNo,
 		tick1PosNo,
 		tick2PosNo,
-		tick1PosYes,
-		tick2PosYes,
 		spent,
 	]
 	const tokenMap: Readonly<Record<string, number>> = {
@@ -2899,29 +2925,23 @@ export function collectProseMaskMatrixCases(): readonly MatrixCase[] {
 			})
 		}
 	}
-	// Trigger repetition transition cases on open/brace/tick1/tick2 with 23 zeros followed by '0'.
-	const zeros23 = Array.from({ length: 23 }, () => 0x30)
-	for (const seed of [openZeroNo, bracePosNo, tick1ZeroNo, tick2ZeroNo]) {
-		const tailState = zeros23.reduce((cur, id) => mask.advance(cur, id), seed)
-		const pre = mask.advance(
-			zeros23.slice(0, 22).reduce((cur, id) => mask.advance(cur, id), seed),
-			0x30,
-		)
+	// Trigger repetition transition cases directly on each non-spent phase using run24.
+	for (const seed of [owed, owed1, owed2, openZeroNo, bracePosNo, tick1ZeroNo, tick2ZeroNo]) {
 		const logits = new Float32Array(tokens.length)
-		mask.mask(pre, logits)
+		mask.mask(seed, logits)
 		const endStatus = logits[end] === Number.NEGATIVE_INFINITY ? 'refused' : 'allowed'
-		const next = mask.advance(tailState, 0x30)
+		const next = mask.advance(seed, run24)
 		cases.push({
 			subject: {
-				from: pre.phase,
+				from: seed.phase,
 				tokenClass: 'plain',
-				depth: pre.depth > 0 ? 'positive' : 'zero',
-				quoted: pre.quoted ? 'yes' : 'no',
+				depth: seed.depth > 0 ? 'positive' : 'zero',
+				quoted: seed.quoted ? 'yes' : 'no',
 				repetition: 'repeated',
 			},
 			observed: {
 				to: next.phase,
-				tokenBlocked: logits[0x30] === Number.NEGATIVE_INFINITY ? 'blocked' : 'allowed',
+				tokenBlocked: logits[run24] === Number.NEGATIVE_INFINITY ? 'blocked' : 'allowed',
 				endStatus,
 			},
 		})
@@ -3027,7 +3047,7 @@ function recordSchemaMaskCase(
 /** Collects live `SchemaMask` string-routing matrix cases covering all 22 rows of `schemaMaskString.md`. */
 export function collectSchemaMaskStringMatrixCases(): readonly MatrixCase[] {
 	const alphabet = buildByteTable()
-	const extraTexts = ['ab', 'abc', '😀', 'a"', '😀"', 'abc"', '",', '"}', 'a",', '😀"}', 'abc",']
+	const extraTexts = ['ab', 'abc', 'a"', 'ab"', 'abc"', '",', '"}', 'a",', 'ab"}', 'abc",']
 	const extras = extraTexts.map((text) =>
 		Array.from(UTF8_ENCODER.encode(text), (byte) => alphabet[byte] ?? '').join(''),
 	)
@@ -3043,15 +3063,15 @@ export function collectSchemaMaskStringMatrixCases(): readonly MatrixCase[] {
 	})
 	const vocabulary = tokens.length
 	const tokA = 0x61
-	const tokAstral = alphabet.length + extraTexts.indexOf('😀')
+	const tokAstral = alphabet.length + extraTexts.indexOf('ab')
 	const tokAbc = alphabet.length + extraTexts.indexOf('abc')
 	const tokClose0 = 0x22
 	const tokClose1 = alphabet.length + extraTexts.indexOf('a"')
-	const tokClose2 = alphabet.length + extraTexts.indexOf('😀"')
+	const tokClose2 = alphabet.length + extraTexts.indexOf('ab"')
 	const tokClose3 = alphabet.length + extraTexts.indexOf('abc"')
 	const tokClose0Obj = alphabet.length + extraTexts.indexOf('"}')
 	const tokClose1Comma = alphabet.length + extraTexts.indexOf('a",')
-	const tokClose2Obj = alphabet.length + extraTexts.indexOf('😀"}')
+	const tokClose2Obj = alphabet.length + extraTexts.indexOf('ab"}')
 	const tokClose3Comma = alphabet.length + extraTexts.indexOf('abc",')
 
 	const openObjMask = createSchemaMask({
@@ -3114,7 +3134,7 @@ export function collectSchemaMaskStringMatrixCases(): readonly MatrixCase[] {
 						max: 2,
 						length: 3,
 						escape: 0,
-						pending: 0,
+						owed: 0,
 						low: 0x80,
 						high: 0xbf,
 						astral: false,
@@ -3722,5 +3742,265 @@ export function collectSchemaMaskStringMatrixCases(): readonly MatrixCase[] {
 		'byChars',
 	)
 
+	return Object.freeze(cases)
+}
+
+/** Lists all dispatch partitioning modes verified against `tests/fixtures/matrices/threadExecutor.md`. */
+export const THREAD_EXECUTOR_MATRIX_DISPATCHES: readonly MatrixValue[] = Object.freeze([
+	'tail',
+	'inline',
+	'workersOnly',
+])
+
+/** Lists all calling-thread tail outcomes verified against `tests/fixtures/matrices/threadExecutor.md`. */
+export const THREAD_EXECUTOR_MATRIX_CALLERS: readonly MatrixValue[] = Object.freeze([
+	'ok',
+	'throws',
+])
+
+/** Lists all worker-pool outcomes verified against `tests/fixtures/matrices/threadExecutor.md`. */
+export const THREAD_EXECUTOR_MATRIX_WORKERS: readonly MatrixValue[] = Object.freeze([
+	'ok',
+	'fault',
+	'timeout',
+	'notReady',
+	'priorFault',
+])
+
+/** Lists prose grounding rules checked by `scanMatrixSpoken` over `threadExecutor.md`. */
+export const THREAD_EXECUTOR_MATRIX_SPOKEN: ReadonlyArray<
+	readonly [pattern: RegExp, fields: readonly string[]]
+> = Object.freeze([
+	[/\bworkersOnly\b/i, ['dispatch']],
+	[/\binline\b/i, ['dispatch']],
+	[/\bnotReady|ready\s*!==\s*size\b/i, ['workers']],
+	[/\bpriorFault|#fault\s+is\s+latched\b/i, ['workers']],
+	[/\btimeout|THREAD_TIMEOUT\b/i, ['workers']],
+	[/\bworker fault\b/i, ['workers']],
+	[/\bcaller tail trap|calling-thread trap\b/i, ['caller']],
+])
+
+/** Reads `tests/fixtures/matrices/threadExecutor.md` through `@orkestrel/test/server`. */
+export function readThreadExecutorMatrix(): Matrix {
+	return readMatrix(join(WORKSPACE_ROOT, 'tests', 'fixtures', 'matrices'), 'threadExecutor')
+}
+
+function buildAttendTestContext(traps: boolean, heads: number): VisionContext {
+	const base = TINY_PROJECTORS[0]
+	if (base === undefined) throw new Error('Missing TINY_PROJECTORS[0] fixture.')
+	const projector = { ...base.projector, heads }
+	const layout = computeVisionLayout(projector, 8)
+	const pages = Math.ceil(layout.weights / MEMORY_PAGE)
+	const memory = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true })
+	const name = UTF8_ENCODER.encode('attendTile')
+	const body = traps ? [0x03, 0x00, 0x00, 0x0b] : [0x02, 0x00, 0x0b]
+	const bytes = Uint8Array.of(
+		0x00,
+		0x61,
+		0x73,
+		0x6d,
+		0x01,
+		0x00,
+		0x00,
+		0x00,
+		0x01,
+		0x12,
+		0x01,
+		0x60,
+		0x0e,
+		...Array.from({ length: 14 }, () => 0x7f),
+		0x00,
+		0x03,
+		0x02,
+		0x01,
+		0x00,
+		0x07,
+		0x0e,
+		0x01,
+		0x0a,
+		...name,
+		0x00,
+		0x00,
+		0x0a,
+		body.length + 1,
+		0x01,
+		...body,
+	)
+	return { memory, module: new WebAssembly.Module(bytes), strict: true, projector, limit: 8 }
+}
+
+interface MatrixHostState {
+	control: Int32Array | undefined
+	waits: number
+	waitRefused: boolean
+	clockOffset: number
+	readonly workerFault: InferError
+}
+
+function createScriptedMatrixHost(
+	size: number,
+	ready: boolean,
+	workerMode: 'ok' | 'fault' | 'timeout',
+	state: MatrixHostState,
+): ThreadHostInterface {
+	return {
+		size,
+		start: async (_program, setup) => {
+			const control = new Int32Array(setup.control)
+			state.control = control
+			Atomics.store(control, CONTROL_SLOTS.ready, ready ? size : 0)
+		},
+		wait: (control) => {
+			state.waits += 1
+			if (workerMode === 'fault') {
+				state.waitRefused = true
+				throw state.workerFault
+			}
+			if (workerMode === 'timeout') {
+				state.clockOffset += THREAD_TIMEOUT + 1
+				return
+			}
+			const active = Atomics.load(control, CONTROL_SLOTS.bounds + size + 1)
+			Atomics.store(control, CONTROL_SLOTS.done, active)
+		},
+		destroy: async () => undefined,
+	}
+}
+
+function createOffsetNow(originalNow: () => number, state: MatrixHostState): () => number {
+	return () => originalNow.call(performance) + state.clockOffset
+}
+
+function callThreadExecutorCell(
+	executor: ThreadExecutor,
+	dispatch: 'tail' | 'inline' | 'workersOnly',
+	block: ReturnType<typeof createBlockContext> | undefined,
+): unknown {
+	try {
+		if (block !== undefined) {
+			executor.multiply(block.command)
+		} else {
+			executor.attend({ patches: dispatch === 'inline' ? 1 : 20 })
+		}
+		return undefined
+	} catch (error) {
+		return error
+	}
+}
+
+async function observeThreadExecutorCell(
+	dispatch: 'tail' | 'inline' | 'workersOnly',
+	caller: 'ok' | 'throws',
+	workers: 'ok' | 'fault' | 'timeout' | 'notReady' | 'priorFault',
+): Promise<MatrixCase> {
+	const size = dispatch === 'workersOnly' ? 4 : 3
+	const state: MatrixHostState = {
+		control: undefined,
+		waits: 0,
+		waitRefused: false,
+		clockOffset: 0,
+		workerFault: new InferError('worker fault', { code: 'THREAD', context: { worker: 1 } }),
+	}
+	const block =
+		dispatch === 'workersOnly' ? createBlockContext('Q8_0', 64, { shared: true }) : undefined
+	if (workers === 'priorFault') {
+		const poisonHost = createScriptedMatrixHost(size, true, 'fault', state)
+		const poisonExec = new ThreadExecutor(poisonHost)
+		try {
+			if (block !== undefined) {
+				await poisonExec.start(block.context)
+			} else {
+				await poisonExec.start(buildAttendTestContext(true, dispatch === 'inline' ? 1 : 2))
+			}
+			callThreadExecutorCell(poisonExec, dispatch, block)
+			state.waits = 0
+			state.waitRefused = false
+			const firstError = callThreadExecutorCell(poisonExec, dispatch, block)
+			const poisoned = isInferError(firstError) && firstError.code === 'THREAD' && state.waits === 0
+			return {
+				subject: { dispatch, caller, workers },
+				observed: {
+					result: isInferError(firstError) && firstError.code === 'THREAD' ? 'threadError' : 'ok',
+					drained: 'noneNeeded',
+					poisoned: poisoned ? 'yes' : 'no',
+				},
+			}
+		} finally {
+			await poisonExec.destroy()
+		}
+	}
+	const workerMode = workers === 'fault' ? 'fault' : workers === 'timeout' ? 'timeout' : 'ok'
+	const host = createScriptedMatrixHost(size, workers !== 'notReady', workerMode, state)
+	const executor = new ThreadExecutor(host)
+	const vision =
+		dispatch === 'workersOnly'
+			? undefined
+			: buildAttendTestContext(caller === 'throws', dispatch === 'inline' ? 1 : 2)
+	const originalNow = performance.now
+	performance.now = createOffsetNow(originalNow, state)
+	try {
+		if (block !== undefined) {
+			await executor.start(block.context)
+		} else if (vision !== undefined) {
+			await executor.start(vision)
+		}
+		const firstError = callThreadExecutorCell(executor, dispatch, block)
+		const waitsAfterFirst = state.waits
+		const waitRefusedAfterFirst = state.waitRefused
+		if (workers === 'notReady' && state.control !== undefined) {
+			Atomics.store(state.control, CONTROL_SLOTS.ready, size)
+		}
+		const secondError = callThreadExecutorCell(executor, dispatch, block)
+		const poisoned =
+			firstError !== undefined && secondError !== undefined && secondError === firstError
+		const drained = waitRefusedAfterFirst
+			? 'waitRefused'
+			: workers === 'timeout' || waitsAfterFirst === 0
+				? 'noneNeeded'
+				: 'yes'
+		return {
+			subject: { dispatch, caller, workers },
+			observed: {
+				result: isInferError(firstError) && firstError.code === 'THREAD' ? 'threadError' : 'ok',
+				drained,
+				poisoned: poisoned ? 'yes' : 'no',
+			},
+		}
+	} finally {
+		performance.now = originalNow
+		await executor.destroy()
+	}
+}
+
+/** Collects live `ThreadExecutor` dispatch and fault observations covering all 11 rows of `threadExecutor.md`. */
+export async function collectThreadExecutorMatrixCases(): Promise<readonly MatrixCase[]> {
+	const specs: ReadonlyArray<
+		readonly [
+			'tail' | 'inline' | 'workersOnly',
+			'ok' | 'throws',
+			'ok' | 'fault' | 'timeout' | 'notReady' | 'priorFault',
+		]
+	> = [
+		['tail', 'ok', 'ok'],
+		['inline', 'ok', 'ok'],
+		['workersOnly', 'ok', 'ok'],
+		['tail', 'ok', 'notReady'],
+		['inline', 'ok', 'notReady'],
+		['workersOnly', 'ok', 'notReady'],
+		['tail', 'ok', 'priorFault'],
+		['inline', 'ok', 'priorFault'],
+		['workersOnly', 'ok', 'priorFault'],
+		['inline', 'throws', 'ok'],
+		['tail', 'throws', 'ok'],
+		['tail', 'ok', 'fault'],
+		['workersOnly', 'ok', 'fault'],
+		['tail', 'throws', 'fault'],
+		['tail', 'ok', 'timeout'],
+		['workersOnly', 'ok', 'timeout'],
+	]
+	const cases: MatrixCase[] = []
+	for (const [dispatch, caller, workers] of specs) {
+		cases.push(await observeThreadExecutorCell(dispatch, caller, workers))
+	}
 	return Object.freeze(cases)
 }

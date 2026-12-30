@@ -228,6 +228,45 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 			},
 		)
 	}
+	const maxPropertiesRaw = candidate['maxProperties']
+	if (
+		maxPropertiesRaw !== undefined &&
+		(!isNonNegativeInteger(maxPropertiesRaw) || !isSafeInteger(maxPropertiesRaw))
+	) {
+		throw new InferError(
+			'A schema grammar requires `maxProperties` to be a non-negative integer.',
+			{
+				code: 'ARGUMENT',
+				context: { maxProperties: maxPropertiesRaw },
+			},
+		)
+	}
+	const propertyNamesRaw = candidate['propertyNames']
+	if (propertyNamesRaw !== undefined && !isRecord(propertyNamesRaw)) {
+		throw new InferError('A schema grammar requires `propertyNames` to be an object.', {
+			code: 'ARGUMENT',
+		})
+	}
+	if (propertyNamesRaw !== undefined) {
+		for (const key of Object.keys(propertyNamesRaw)) {
+			if (key !== 'maxLength') {
+				throw new InferError(
+					`A schema grammar refuses unsupported \`propertyNames\` keyword ${JSON.stringify(key)}.`,
+					{ code: 'ARGUMENT', context: { keyword: `propertyNames.${key}` } },
+				)
+			}
+		}
+	}
+	const namesMaxRaw = propertyNamesRaw === undefined ? undefined : propertyNamesRaw['maxLength']
+	if (
+		namesMaxRaw !== undefined &&
+		(!isNonNegativeInteger(namesMaxRaw) || !isSafeInteger(namesMaxRaw))
+	) {
+		throw new InferError(
+			'A schema grammar requires `propertyNames.maxLength` to be a non-negative integer.',
+			{ code: 'ARGUMENT', context: { maxLength: namesMaxRaw } },
+		)
+	}
 	const minimumRaw = candidate['minimum']
 	if (minimumRaw !== undefined && !isFiniteNumber(minimumRaw)) {
 		throw new InferError('A schema grammar requires `minimum` to be a finite number.', {
@@ -466,7 +505,9 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 					? declaredType
 					: candidate['properties'] !== undefined ||
 						  candidate['required'] !== undefined ||
-						  candidate['additionalProperties'] !== undefined
+						  candidate['additionalProperties'] !== undefined ||
+						  maxPropertiesRaw !== undefined ||
+						  propertyNamesRaw !== undefined
 						? 'object'
 						: candidate['items'] !== undefined ||
 							  candidate['prefixItems'] !== undefined ||
@@ -723,43 +764,6 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 						code: 'ARGUMENT',
 					})
 				}
-				const maxPropertiesRaw = candidate['maxProperties']
-				if (
-					maxPropertiesRaw !== undefined &&
-					(!isNonNegativeInteger(maxPropertiesRaw) || !isSafeInteger(maxPropertiesRaw))
-				) {
-					throw new InferError(
-						'A schema grammar requires `maxProperties` to be a non-negative integer.',
-						{ code: 'ARGUMENT', context: { maxProperties: maxPropertiesRaw } },
-					)
-				}
-				const propertyNamesRaw = candidate['propertyNames']
-				if (propertyNamesRaw !== undefined && !isRecord(propertyNamesRaw)) {
-					throw new InferError('A schema grammar requires `propertyNames` to be an object.', {
-						code: 'ARGUMENT',
-					})
-				}
-				if (propertyNamesRaw !== undefined) {
-					for (const key of Object.keys(propertyNamesRaw)) {
-						if (key !== 'maxLength') {
-							throw new InferError(
-								`A schema grammar refuses unsupported \`propertyNames\` keyword ${JSON.stringify(key)}.`,
-								{ code: 'ARGUMENT', context: { keyword: `propertyNames.${key}` } },
-							)
-						}
-					}
-				}
-				const namesMaxRaw =
-					propertyNamesRaw === undefined ? undefined : propertyNamesRaw['maxLength']
-				if (
-					namesMaxRaw !== undefined &&
-					(!isNonNegativeInteger(namesMaxRaw) || !isSafeInteger(namesMaxRaw))
-				) {
-					throw new InferError(
-						'A schema grammar requires `propertyNames.maxLength` to be a non-negative integer.',
-						{ code: 'ARGUMENT', context: { maxLength: namesMaxRaw } },
-					)
-				}
 				const requiredList = Array.from(new Set(requiredRaw ?? [])).toSorted()
 				const requiredSet = new Set(requiredList)
 				if (maxPropertiesRaw !== undefined && requiredList.length > maxPropertiesRaw) {
@@ -777,7 +781,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 				}
 				if (namesMaxRaw !== undefined) {
 					for (const name of requiredList) {
-						if (name.length > namesMaxRaw) {
+						if (Array.from(name).length > namesMaxRaw) {
 							throw new InferError(
 								`The schema is unsatisfiable because required key ${JSON.stringify(name)} exceeds \`propertyNames.maxLength\` (${namesMaxRaw}).`,
 								{
@@ -806,7 +810,7 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 							{ code: 'ARGUMENT', context: { property: name } },
 						)
 					}
-					if (namesMaxRaw !== undefined && name.length > namesMaxRaw) {
+					if (namesMaxRaw !== undefined && Array.from(name).length > namesMaxRaw) {
 						refused.push(name)
 						continue
 					}
@@ -889,11 +893,22 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 					additionalRaw === false ||
 					(additionalCompiled !== undefined && !additionalCompiled.success)
 				if (additionalClosed) {
-					const missing = requiredList.filter((name) => !declaredKeys.has(name))
-					if (missing.length > 0) {
+					const absent = requiredList.filter((name) => !declaredKeys.has(name))
+					if (absent.length > 0) {
 						throw new InferError(
-							`The schema is unsatisfiable because required keys ${missing.map((name) => JSON.stringify(name)).join(', ')} are absent from \`properties\` under \`additionalProperties: false\`.`,
-							{ code: 'ARGUMENT', context: { unsatisfiable: true, required: missing } },
+							`The schema is unsatisfiable because required keys ${absent.map((name) => JSON.stringify(name)).join(', ')} are absent from \`properties\` under \`additionalProperties: false\`.`,
+							{ code: 'ARGUMENT', context: { unsatisfiable: true, required: absent } },
+						)
+					}
+				} else if (maxPropertiesRaw !== undefined) {
+					const absentOpen = requiredList.filter((name) => !declaredKeys.has(name))
+					if (absentOpen.length > 0) {
+						throw new InferError(
+							`A schema grammar refuses required keys ${absentOpen.map((name) => JSON.stringify(name)).join(', ')} absent from \`properties\` with open \`additionalProperties\` and \`maxProperties\`.`,
+							{
+								code: 'ARGUMENT',
+								context: { required: absentOpen, maxProperties: maxPropertiesRaw },
+							},
 						)
 					}
 				}

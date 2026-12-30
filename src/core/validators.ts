@@ -87,6 +87,7 @@ import {
 	arrayOf,
 	holds,
 	instanceOf,
+	isArray,
 	isArrayBuffer,
 	isBoolean,
 	isFiniteNumber,
@@ -1641,29 +1642,109 @@ export function isSchemaMaskState(value: unknown): value is SchemaMaskState {
  *
  * @example
  * ```ts
- * isProseMaskState({ key: 'owed', accepted: false, free: false, phase: 'owed', depth: 0, quoted: false, tail: '' }) // true
+ * isProseMaskState({ key: 'owed:0:0', accepted: false, free: false, phase: 'owed', depth: 0, quoted: false, tail: '' }) // true
  * ```
  */
 export function isProseMaskState(value: unknown): value is ProseMaskState {
-	return holds(() =>
-		recordOf({
-			key: isString,
-			accepted: isBoolean,
-			free: isBoolean,
-			phase: (candidate): candidate is ProseMaskState['phase'] =>
-				candidate === 'owed' ||
-				candidate === 'owed1' ||
-				candidate === 'owed2' ||
-				candidate === 'open' ||
-				candidate === 'brace' ||
-				candidate === 'tick1' ||
-				candidate === 'tick2' ||
-				candidate === 'spent',
-			depth: andOf(isNonNegativeInteger, isSafeInteger),
-			quoted: isBoolean,
-			tail: isString,
-		})(value),
-	)
+	return holds(() => {
+		if (!isRecord(value)) return false
+		for (const name of Object.keys(value)) {
+			if (
+				name !== 'key' &&
+				name !== 'accepted' &&
+				name !== 'free' &&
+				name !== 'phase' &&
+				name !== 'depth' &&
+				name !== 'quoted' &&
+				name !== 'tail' &&
+				name !== 'string' &&
+				name !== 'held' &&
+				name !== 'carry'
+			) {
+				return false
+			}
+		}
+		const phase = value['phase']
+		const depth = value['depth']
+		const quoted = value['quoted']
+		const accepted = value['accepted']
+		const free = value['free']
+		const tail = value['tail']
+		const key = value['key']
+		if (
+			!isString(key) ||
+			!isBoolean(accepted) ||
+			free !== false ||
+			!isString(tail) ||
+			(phase !== 'owed' &&
+				phase !== 'owed1' &&
+				phase !== 'owed2' &&
+				phase !== 'open' &&
+				phase !== 'brace' &&
+				phase !== 'tick1' &&
+				phase !== 'tick2' &&
+				phase !== 'spent') ||
+			!isNonNegativeInteger(depth) ||
+			!isSafeInteger(depth) ||
+			!isBoolean(quoted)
+		) {
+			return false
+		}
+		const strVal = value['string']
+		if (strVal !== undefined && !isBoolean(strVal)) return false
+		const heldVal = value['held']
+		if (heldVal !== undefined && (!isNonNegativeInteger(heldVal) || !isSafeInteger(heldVal))) {
+			return false
+		}
+		const carryVal = value['carry']
+		if (
+			carryVal !== undefined &&
+			(!isArray(carryVal) ||
+				carryVal.length > 3 ||
+				!carryVal.every((b) => isNonNegativeInteger(b) && isSafeInteger(b) && b <= 255))
+		) {
+			return false
+		}
+		const inString = strVal === true
+		const heldCount = typeof heldVal === 'number' ? heldVal : 0
+		const carryCount = isArray(carryVal) ? carryVal.length : 0
+		if (phase === 'owed' || phase === 'owed1' || phase === 'owed2') {
+			if (
+				accepted ||
+				depth !== 0 ||
+				quoted ||
+				tail !== '' ||
+				inString ||
+				heldCount !== 0 ||
+				carryCount !== 0
+			) {
+				return false
+			}
+			return key === `${phase}:0:0`
+		}
+		if (phase === 'spent') {
+			if (
+				!accepted ||
+				depth !== 0 ||
+				quoted ||
+				tail !== '' ||
+				inString ||
+				heldCount !== 0 ||
+				carryCount !== 0
+			) {
+				return false
+			}
+			return key === 'spent:0:0'
+		}
+		if (!accepted) return false
+		if (phase === 'brace' && (depth < 1 || quoted)) return false
+		if ((phase === 'tick1' || phase === 'tick2') && quoted) return false
+		if (depth === 0 && (inString || heldCount !== 0)) return false
+		if (!inString && heldCount !== 0) return false
+		const baseKey = `${phase}:${depth}:${quoted ? '1' : '0'}`
+		const fullKey = `${baseKey}:${inString ? '1' : '0'}:${heldCount}:${isArray(carryVal) ? carryVal.join(',') : ''}`
+		return key === baseKey || key === fullKey
+	})
 }
 
 /**

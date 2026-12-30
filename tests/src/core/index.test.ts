@@ -1158,6 +1158,8 @@ describe('src core entry', () => {
 				'resolveOptimizerStep',
 				'resolveSpanWeights',
 				'PROSE_OWED_LIMIT',
+				'REPETITION_ALNUM_PATTERN',
+				'REPETITION_MARK_PATTERN',
 				'REPETITION_PERIOD_LIMIT',
 				'REPETITION_RUN_LIMIT',
 				'REPETITION_SPAN_LIMIT',

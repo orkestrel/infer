@@ -47,6 +47,7 @@ import {
 	stageNothing,
 	TINY_HYBRID_ARCHITECTURE,
 	TINY_HYBRID_LIMIT,
+	createDestroyOrderPort,
 } from '../../../setup.js'
 
 const BASE = buildTinyBase()
@@ -1860,5 +1861,20 @@ describe('PortForward', () => {
 		expect(values).toHaveLength(layers)
 		expect(keys[0]?.length).toBe(rows * span)
 		expect(values[0]?.length).toBe(rows * span)
+	})
+
+	it('detaches its message listener synchronously before awaiting destroy and ignores malformed frames after destroy', async () => {
+		const options = await createRoundOptions(BASE, 16)
+		onTestFinished(() => options.executor.destroy())
+		const listeners = new Set<(event: MessageEvent) => void>()
+		const events: string[] = []
+		const port = createDestroyOrderPort(events, listeners)
+		const forward = new PortForward({ port, context: options.context })
+		const saved = Array.from(listeners)[0]
+		const closing = forward.destroy()
+		expect(saved !== undefined && listeners.has(saved)).toBe(false)
+		expect(events).toStrictEqual(['removedListener', 'postedDestroy'])
+		saved?.(new MessageEvent('message', { data: 'malformed' }))
+		await closing
 	})
 })

@@ -1,26 +1,34 @@
-// Model: BackbonePool slot accounting and lifecycle
-// Traces:
-// - src/core/pools/BackbonePool.ts (BackbonePool.generate, destroy, #make, #destroyMember)
-// Contract boundary: src/core/pools/BackbonePool.ts (tests/src/core/pools/BackbonePool.test.ts)
-//
-// Bounds:
-// - Pool size = 2 (slot 0 held by #first initially, slot 1 in #slots)
-// - 2 callers / members (m0, m1), 1 pool.destroy call
+// Traces: src/core/pools/BackbonePool.ts:266-296
+// Traces: src/core/pools/BackbonePool.ts:317-385
 
 interface BackbonePoolState {
 	firstHeld: boolean
 	slot0Free: boolean
 	slot1Free: boolean
-	m0State: 'none' | 'creating' | 'idle' | 'leased' | 'destroying' | 'destroyed'
+	m0State:
+		| 'none'
+		| 'creating'
+		| 'idle'
+		| 'leased'
+		| 'destroying'
+		| 'mismatchDestroying'
+		| 'destroyed'
 	m0Slot: -1 | 0 | 1
 	m0FromFirst: boolean
-	m1State: 'none' | 'creating' | 'idle' | 'leased' | 'destroying' | 'destroyed'
+	m1State:
+		| 'none'
+		| 'creating'
+		| 'idle'
+		| 'leased'
+		| 'destroying'
+		| 'mismatchDestroying'
+		| 'destroyed'
 	m1Slot: -1 | 0 | 1
 	m1FromFirst: boolean
 	poolDestroyed: boolean
 	duplicateSlot: boolean
-	disposedWhileGenerating: boolean
 	slotFallbackBug: boolean
+	slotReturnedAfterDestroy: boolean
 }
 
 const state: BackbonePoolState = {
@@ -35,8 +43,8 @@ const state: BackbonePoolState = {
 	m1FromFirst: false,
 	poolDestroyed: false,
 	duplicateSlot: false,
-	disposedWhileGenerating: false,
 	slotFallbackBug: false,
+	slotReturnedAfterDestroy: false,
 }
 
 function claimSlot(member: 'm0' | 'm1'): void {
@@ -76,7 +84,10 @@ function claimSlot(member: 'm0' | 'm1'): void {
 }
 
 function returnSlot(slot: -1 | 0 | 1): void {
-	if (state.poolDestroyed || slot === -1) return
+	const destroyedBefore = state.poolDestroyed
+	if (state.poolDestroyed) return
+	if (slot === -1) return
+	if (destroyedBefore) state.slotReturnedAfterDestroy = true
 	if (slot === 0) {
 		if (state.slot0Free) state.duplicateSlot = true
 		state.slot0Free = true
@@ -106,6 +117,32 @@ export function finishCreateOk(member: 'm0' | 'm1'): void {
 	} else {
 		if (state.m1State !== 'creating') return
 		state.m1State = 'leased'
+	}
+}
+
+export function finishCreateBindingMismatch(member: 'm0' | 'm1'): void {
+	if (member === 'm0') {
+		if (state.m0State !== 'creating' || state.m0FromFirst) return
+		state.m0State = 'mismatchDestroying'
+	} else {
+		if (state.m1State !== 'creating' || state.m1FromFirst) return
+		state.m1State = 'mismatchDestroying'
+	}
+}
+
+export function finishMismatchDestroy(member: 'm0' | 'm1'): void {
+	if (member === 'm0') {
+		if (state.m0State !== 'mismatchDestroying') return
+		returnSlot(state.m0Slot)
+		state.m0Slot = -1
+		state.m0FromFirst = false
+		state.m0State = 'none'
+	} else {
+		if (state.m1State !== 'mismatchDestroying') return
+		returnSlot(state.m1Slot)
+		state.m1Slot = -1
+		state.m1FromFirst = false
+		state.m1State = 'none'
 	}
 }
 
@@ -176,8 +213,6 @@ export function poolDestroy(): void {
 	if (state.poolDestroyed) return
 	state.poolDestroyed = true
 	state.firstHeld = false
-	if (state.m0State === 'leased') state.disposedWhileGenerating = true
-	if (state.m1State === 'leased') state.disposedWhileGenerating = true
 	if (state.m0State === 'idle' || state.m0State === 'leased') {
 		state.m0State = 'destroying'
 	}
@@ -201,6 +236,6 @@ export function slotConservation(): boolean {
 	return held === 2
 }
 
-export function disposedWhileLeasedOnlyAfterPoolDestroy(): boolean {
-	return !state.disposedWhileGenerating || state.poolDestroyed
+export function noSlotReturnAfterDestroy(): boolean {
+	return !state.slotReturnedAfterDestroy
 }

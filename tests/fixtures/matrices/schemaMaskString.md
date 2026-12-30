@@ -1,6 +1,6 @@
 # SchemaMaskString
 
-Answers which bitmask routing path (`general`, `openKeyIndex`, `empty`, `stringFree`, `stringMin`, `stringZero`, `stringBounded`), interior-token admission, and closing-suffix admission `SchemaMask` selects across `phase`, `escape`, `pending`, `needed`, `remaining`, `prefixChars`, and `units` bounds (including UTF-16 astral `units = 2`).
+Answers which bitmask routing path (`general`, `openKeyIndex`, `empty`, `stringFree`, `stringMin`, `stringZero`, `stringBounded`), interior-token admission, and closing-suffix admission `SchemaMask` selects across `phase`, `escape`, `pending`, `needed`, `remaining`, `prefixChars`, and `units` bounds (including multi-character `units = 2` code-point tokens).
 
 ## Reading
 
@@ -15,8 +15,8 @@ Every row matches a `SchemaMask` string-routing subject when all populated condi
 | pending     | condition | Whether a split multi-byte UTF-8 sequence is pending (`zero`, `active`)                                                 |
 | needed      | condition | Remaining `minLength` requirement `max(0, min - length)` (`zero`, `positive`)                                           |
 | remaining   | condition | Remaining `maxLength` headroom `max - length` relative to `maxStringUnits` (`negative`, `zero`, `bounded`, `unbounded`) |
-| prefixChars | condition | Closing token UTF-16 `prefixChars` relative to `[needed, remaining]` (`belowMin`, `inRange`, `overMax`, `na`)           |
-| units       | condition | Interior token UTF-16 `units` relative to `remaining` (`one`, `two`, `over`, `na`)                                      |
+| prefixChars | condition | Closing token code-point `prefixChars` relative to `[needed, remaining]` (`belowMin`, `inRange`, `overMax`, `na`)       |
+| units       | condition | Interior token code-point `units` relative to `remaining` (`one`, `two`, `over`, `na`)                                  |
 | route       | outcome   | Bitmask dispatch route (`general`, `openKeyIndex`, `empty`, `stringFree`, `stringMin`, `stringZero`, `stringBounded`)   |
 | interior    | outcome   | Interior token bitset source or outcome (`scanned`, `openKeyBits`, `freeBits`, `interiorBits`, `cachedBits`, `blocked`) |
 | closing     | outcome   | Closing token bitset source or outcome (`scanned`, `suffixScan`, `allSuffix`, `byChars`, `blocked`)                     |

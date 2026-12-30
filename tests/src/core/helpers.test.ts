@@ -25389,7 +25389,7 @@ describe('schema mask byte helpers', () => {
 				max: 8,
 				length: 3,
 				escape: 2,
-				pending: 1,
+				owed: 1,
 				low: 128,
 				high: 191,
 				astral: true,
@@ -25402,7 +25402,7 @@ describe('schema mask byte helpers', () => {
 				min: 0,
 				length: 0,
 				escape: 0,
-				pending: 0,
+				owed: 0,
 				low: 0,
 				high: 0,
 				astral: false,
@@ -25419,7 +25419,7 @@ describe('schema mask byte helpers', () => {
 		[{ phase: 'object', node: 0, stage: 'open', seen: [], spaces: 0, count: 1 }, 'o0:open::0:1:'],
 		[{ phase: 'key', node: 0, offset: 2, choices: [1] }, 'k0:2:1'],
 		[
-			{ phase: 'openKey', node: 5, escape: 1, pending: 0, low: 0, high: 0, raw: 'ab' },
+			{ phase: 'openKey', node: 5, escape: 1, owed: 0, low: 0, high: 0, raw: 'ab' },
 			'ok5:1:0:0:0:ab',
 		],
 	])('renders the key of the frame %o', (frame, key) => {
@@ -25430,14 +25430,14 @@ describe('schema mask byte helpers', () => {
 describe('scanRepetition', () => {
 	it('flags alphanumeric runs and non-uniform periodic cycles meeting span limits while sparing separators', () => {
 		expect(scanRepetition(`ok ${'0'.repeat(24)}`)).toStrictEqual({
-			kind: 'run',
+			form: 'run',
 			onset: 3,
 			period: 1,
 			span: 24,
 			preview: '0',
 		})
 		expect(scanRepetition('abc1'.repeat(6))).toStrictEqual({
-			kind: 'cycle',
+			form: 'cycle',
 			onset: 0,
 			period: 4,
 			span: 24,
@@ -25451,8 +25451,14 @@ describe('scanRepetition', () => {
 			'ha ha ha',
 			'-'.repeat(30),
 			'='.repeat(30),
+			'𝐀'.repeat(12),
+			'e\u0301'.repeat(12),
+			'| 0 | '.repeat(7),
+			'| 0.00 | '.repeat(8),
 		]) {
 			expect(scanRepetition(clean)).toBeUndefined()
 		}
+		expect(scanRepetition('| err | '.repeat(40))?.form).toBe('cycle')
+		expect(scanRepetition('foo bar '.repeat(3))?.form).toBe('cycle')
 	})
 })

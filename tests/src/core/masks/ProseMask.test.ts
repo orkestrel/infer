@@ -4,7 +4,9 @@ import {
 	buildByteTable,
 	isMaskInterface,
 	isProseMaskState,
+	PROSE_OWED_LIMIT,
 	ProseMask,
+	REPETITION_PERIOD_LIMIT,
 	TOKEN_TYPES,
 	Tokenizer,
 	UTF8_ENCODER,
@@ -148,6 +150,7 @@ describe('ProseMask', () => {
 			TAB_FENCE,
 			OUTCOME_JSON,
 			FENCE_TEXT,
+			BRACE_NL_QUOTE,
 		]
 		expect(
 			Array.from(openLogits.keys()).filter((id) => openLogits[id] === Number.NEGATIVE_INFINITY),
@@ -353,5 +356,114 @@ describe('ProseMask', () => {
 		})
 		expect(captureError(() => mask.advance(stray, 1))).toMatchObject({ code: 'ARGUMENT' })
 		expect(captureError(() => mask.bitset(mask.clear(), -1))).toMatchObject({ code: 'ARGUMENT' })
+		expect(
+			isProseMaskState({
+				key: 'tick1:0:1',
+				accepted: true,
+				free: false,
+				phase: 'tick1',
+				depth: 0,
+				quoted: true,
+				tail: '',
+			}),
+		).toBe(false)
+	})
+
+	it('pins PROSE_OWED_LIMIT ladder depth, handles owed-to-spent repetition, streaming UTF-8 carry, brace quotes/escapes/ignorable colon, and tail-boundary overshoot', () => {
+		const mask = new ProseMask({ tokenizer: TOKENIZER, refused: [END] })
+		// PROSE_OWED_LIMIT ladder pin: advancing ws exactly PROSE_OWED_LIMIT times reaches final owed phase.
+		const phases = [mask.clear().phase]
+		let cursor = mask.clear()
+		for (let step = 0; step < PROSE_OWED_LIMIT; step += 1) {
+			cursor = mask.advance(cursor, 0x20)
+			phases.push(cursor.phase)
+		}
+		expect(phases).toHaveLength(PROSE_OWED_LIMIT + 1)
+		expect(phases).toStrictEqual(['owed', 'owed1', 'owed2'])
+		expect(mask.advance(cursor, 0x20).phase).toBe('owed2')
+
+		// owed* -> spent when a single opening token carries a 24-char run.
+		const runTokens = [
+			...ALPHABET,
+			'0'.repeat(24),
+			'\u200b:',
+			'{a {b} "kind":',
+			'{a {b}} "kind":',
+			'<|im_end|>',
+		]
+		const runEnd = runTokens.length - 1
+		const runTok = new Tokenizer({
+			tokens: runTokens,
+			types: runTokens.map((_, id) => (id < runEnd ? TOKEN_TYPES.normal : TOKEN_TYPES.control)),
+			merges: [],
+			patterns: [],
+			end: runEnd,
+			ends: [runEnd],
+		})
+		const runMask = new ProseMask({ tokenizer: runTok, refused: [runEnd] })
+		const run24Id = ALPHABET.length
+		const zwspColonId = run24Id + 1
+		const singleNestedId = run24Id + 2
+		const singleClosedId = run24Id + 3
+		expect(runMask.advance(runMask.clear(), run24Id).phase).toBe('spent')
+		expect(runMask.advance(runMask.advance(runMask.clear(), 0x20), run24Id).phase).toBe('spent')
+
+		// 7a: streaming UTF-8 carry decodes split multibyte bytes instead of emitting U+FFFD.
+		const utf8Repeat = Array.from(UTF8_ENCODER.encode(`Count ${'é'.repeat(24)}`)).reduce(
+			(cur, byte) => mask.advance(cur, byte),
+			mask.clear(),
+		)
+		expect(utf8Repeat.phase).toBe('spent')
+		const utf8Varied = Array.from(UTF8_ENCODER.encode('aé aè aê aë aì aí aî aï ')).reduce(
+			(cur, byte) => mask.advance(cur, byte),
+			mask.clear(),
+		)
+		expect(utf8Varied.phase).toBe('open')
+
+		// 9a: quoted braces hold depth until closing quote or raw newline; escapes keep string open.
+		const quotedClose = Array.from(UTF8_ENCODER.encode('Note {a "x}" ')).reduce(
+			(cur, byte) => mask.advance(cur, byte),
+			mask.clear(),
+		)
+		expect(quotedClose.depth).toBe(1)
+		const qCloseLogits = new Float32Array(TOKENS.length)
+		mask.mask(quotedClose, qCloseLogits)
+		expect(qCloseLogits[KEY_KIND]).toBe(Number.NEGATIVE_INFINITY)
+
+		const escapedQuote = Array.from(UTF8_ENCODER.encode('Note {a "x\\"{y} ')).reduce(
+			(cur, byte) => mask.advance(cur, byte),
+			mask.clear(),
+		)
+		expect(escapedQuote.depth).toBe(1)
+
+		const newlineFlush = Array.from(UTF8_ENCODER.encode('Note {a "x}\n')).reduce(
+			(cur, byte) => mask.advance(cur, byte),
+			mask.clear(),
+		)
+		expect(newlineFlush.depth).toBe(0)
+
+		// Ignorable code point before colon after quote inside brace stays blocked.
+		const afterQuoteInBrace = Array.from(UTF8_ENCODER.encode('Note {a "kind"')).reduce(
+			(cur, byte) => runMask.advance(cur, byte),
+			runMask.clear(),
+		)
+		const zwspLogits = new Float32Array(runTokens.length)
+		runMask.mask(afterQuoteInBrace, zwspLogits)
+		expect(zwspLogits[zwspColonId]).toBe(Number.NEGATIVE_INFINITY)
+
+		// Single-token nested unclosed brace key is refused while balanced brace key is allowed.
+		const openRun = runMask.advance(runMask.clear(), 0x41)
+		const singleLogits = new Float32Array(runTokens.length)
+		runMask.mask(openRun, singleLogits)
+		expect(singleLogits[singleNestedId]).toBe(Number.NEGATIVE_INFINITY)
+		expect(singleLogits[singleClosedId]).toBe(0)
+
+		// 9c: cycle of period=120 crossing the 360-unit tail boundary is caught before slicing.
+		const unit = `${'a'.repeat(REPETITION_PERIOD_LIMIT - 3)}.\n#`
+		const overshoot = Array.from(UTF8_ENCODER.encode(unit.repeat(3))).reduce(
+			(cur, byte) => mask.advance(cur, byte),
+			mask.clear(),
+		)
+		expect(overshoot.phase).toBe('spent')
 	})
 })

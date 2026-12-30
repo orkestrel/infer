@@ -3226,6 +3226,12 @@ export const REPETITION_SPAN_LIMIT = 24
  */
 export const REPETITION_PERIOD_LIMIT = 120
 
+/** Matches one Unicode letter or number character inside `scanRepetition`. */
+export const REPETITION_ALNUM_PATTERN: RegExp = /[\p{L}\p{N}]/u
+
+/** Matches one Unicode combining mark attached to a preceding base code point inside `scanRepetition`. */
+export const REPETITION_MARK_PATTERN: RegExp = /\p{M}/u
+
 /**
  * Holds how many of the last token ids the presence penalty reads: Ollama's default
  * `repeat_last_n`, which it passes to llama.cpp's penalty sampler as `penalty_last_n`.

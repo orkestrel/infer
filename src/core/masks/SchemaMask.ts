@@ -612,8 +612,8 @@ export class SchemaMask implements SchemaMaskInterface {
 			const top = thread.frames[thread.frames.length - 1]
 			return (
 				top !== undefined &&
-				((top.phase === 'string' && top.escape === 0 && top.pending === 0) ||
-					(top.phase === 'openKey' && top.escape === 0 && top.pending === 0))
+				((top.phase === 'string' && top.escape === 0 && top.owed === 0) ||
+					(top.phase === 'openKey' && top.escape === 0 && top.owed === 0))
 			)
 		})
 		const stringIndex = needsStringIndex ? this.#resolveStringIndex() : undefined
@@ -627,7 +627,7 @@ export class SchemaMask implements SchemaMaskInterface {
 				stringIndex !== undefined &&
 				top.phase === 'string' &&
 				top.escape === 0 &&
-				top.pending === 0
+				top.owed === 0
 			) {
 				stringThreads.push(thread)
 			} else if (
@@ -635,7 +635,7 @@ export class SchemaMask implements SchemaMaskInterface {
 				stringIndex !== undefined &&
 				top.phase === 'openKey' &&
 				top.escape === 0 &&
-				top.pending === 0
+				top.owed === 0
 			) {
 				openKeyThreads.push(thread)
 			} else {
@@ -648,6 +648,7 @@ export class SchemaMask implements SchemaMaskInterface {
 			}
 			for (const thread of openKeyThreads) {
 				const top = thread.frames[thread.frames.length - 1]
+				const parent = thread.frames[thread.frames.length - 2]
 				const rawNode =
 					top !== undefined && top.phase === 'openKey' && top.node !== -1
 						? this.#grammar.nodes[top.node]
@@ -657,12 +658,22 @@ export class SchemaMask implements SchemaMaskInterface {
 				if (namesMax === undefined || top === undefined || top.phase !== 'openKey') {
 					this.#orWords(words, stringIndex.interiorBits)
 				} else {
-					const remaining = namesMax - SchemaMask.#measureOpenKeyUnits(top.raw)
-					if (remaining < 0) continue
-					if (remaining >= stringIndex.maxStringUnits) {
+					const left = namesMax - SchemaMask.#measureOpenKeyUnits(top.raw)
+					if (left < 0) continue
+					if (
+						parent !== undefined &&
+						parent.phase === 'object' &&
+						rawNode !== undefined &&
+						rawNode.form === 'object' &&
+						this.#hasBlockedPrefix(rawNode, parent, top.raw, namesMax)
+					) {
+						this.#scanLcpPieces(words, [thread], this.#sortedPieces, this.#lcp, this.#byteEnd)
+						continue
+					}
+					if (left >= stringIndex.maxStringUnits) {
 						this.#orWords(words, stringIndex.interiorBits)
-					} else if (remaining > 0) {
-						this.#orWords(words, this.#resolveBoundedInteriorBits(stringIndex, remaining))
+					} else if (left > 0) {
+						this.#orWords(words, this.#resolveBoundedInteriorBits(stringIndex, left))
 					}
 				}
 				this.#scanLcpPieces(
@@ -731,8 +742,8 @@ export class SchemaMask implements SchemaMaskInterface {
 		const bounds = { maxUnits: 0 }
 		for (const entry of this.#sortedPieces) {
 			const cls = this.#classifyStringBytes(entry.bytes)
-			if (cls.kind === 'invalid') continue
-			if (cls.kind === 'interior') {
+			if (cls.form === 'invalid') continue
+			if (cls.form === 'interior') {
 				if (cls.units > bounds.maxUnits) bounds.maxUnits = cls.units
 				this.#setTokenBits(interiorBits, entry.ids)
 				this.#setTokenBits(freeStringBits, entry.ids)
@@ -823,7 +834,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		return built
 	}
 
-	// Lazily builds and caches the cumulative interior-token bitset admitting pieces with units <= remaining.
+	// Lazily builds and caches the cumulative interior-token bitset admitting pieces with units <= left.
 	#resolveBoundedInteriorBits(
 		stringIndex: {
 			readonly interiorByUnits: ReadonlyArray<{
@@ -832,16 +843,16 @@ export class SchemaMask implements SchemaMaskInterface {
 			}>
 			readonly boundedInteriorCache: Map<number, Uint32Array<ArrayBuffer>>
 		},
-		remaining: number,
+		left: number,
 	): Uint32Array<ArrayBuffer> {
-		const cached = stringIndex.boundedInteriorCache.get(remaining)
+		const cached = stringIndex.boundedInteriorCache.get(left)
 		if (cached !== undefined) return cached
 		const bits = new Uint32Array(Math.ceil(this.#vocabulary / 32))
 		for (const group of stringIndex.interiorByUnits) {
-			if (group.units > remaining) break
+			if (group.units > left) break
 			this.#setTokenBits(bits, group.ids)
 		}
-		stringIndex.boundedInteriorCache.set(remaining, bits)
+		stringIndex.boundedInteriorCache.set(left, bits)
 		return bits
 	}
 
@@ -877,18 +888,18 @@ export class SchemaMask implements SchemaMaskInterface {
 		const top = thread.frames[thread.frames.length - 1]
 		if (top === undefined || top.phase !== 'string') return
 		const needed = Math.max(0, top.min - top.length)
-		const remaining = top.max === undefined ? Number.POSITIVE_INFINITY : top.max - top.length
-		if (remaining < 0) return
-		if (needed === 0 && remaining >= stringIndex.maxStringUnits) {
+		const left = top.max === undefined ? Number.POSITIVE_INFINITY : top.max - top.length
+		if (left < 0) return
+		if (needed === 0 && left >= stringIndex.maxStringUnits) {
 			this.#orWords(words, stringIndex.freeStringBits)
 		} else {
-			if (remaining >= stringIndex.maxStringUnits) {
+			if (left >= stringIndex.maxStringUnits) {
 				this.#orWords(words, stringIndex.interiorBits)
-			} else if (remaining > 0) {
-				this.#orWords(words, this.#resolveBoundedInteriorBits(stringIndex, remaining))
+			} else if (left > 0) {
+				this.#orWords(words, this.#resolveBoundedInteriorBits(stringIndex, left))
 			}
 			for (const group of stringIndex.emptySuffixClosing) {
-				if (group.prefixChars >= needed && group.prefixChars <= remaining) {
+				if (group.prefixChars >= needed && group.prefixChars <= left) {
 					this.#setTokenBits(words, group.ids)
 				}
 			}
@@ -929,11 +940,11 @@ export class SchemaMask implements SchemaMaskInterface {
 			}
 			cursor.valid = bytes.length
 			cursor.fail = Number.POSITIVE_INFINITY
-			if (needed === 0 && remaining >= stringIndex.maxStringUnits) {
+			if (needed === 0 && left >= stringIndex.maxStringUnits) {
 				this.#setTokenBits(words, entry.allIds)
 			} else {
 				for (const group of entry.byChars) {
-					if (group.prefixChars >= needed && group.prefixChars <= remaining) {
+					if (group.prefixChars >= needed && group.prefixChars <= left) {
 						this.#setTokenBits(words, group.ids)
 					}
 				}
@@ -1083,24 +1094,23 @@ export class SchemaMask implements SchemaMaskInterface {
 	#classifyStringBytes(
 		bytes: Uint8Array,
 	):
-		| { readonly kind: 'interior'; readonly units: number }
-		| { readonly kind: 'closing'; readonly prefixChars: number; readonly suffix: Uint8Array }
-		| { readonly kind: 'invalid' } {
-		const st = { escape: 0, pending: 0, low: 0x80, high: 0xbf, astral: false, chars: 0 }
+		| { readonly form: 'interior'; readonly units: number }
+		| { readonly form: 'closing'; readonly prefixChars: number; readonly suffix: Uint8Array }
+		| { readonly form: 'invalid' } {
+		const st = { escape: 0, owed: 0, low: 0x80, high: 0xbf, chars: 0 }
 		for (let i = 0; i < bytes.length; i += 1) {
 			const byte = bytes[i]
-			if (byte === undefined) return { kind: 'invalid' }
-			if (st.pending > 0) {
-				if (byte < st.low || byte > st.high) return { kind: 'invalid' }
-				st.pending -= 1
-				if (st.pending > 0) {
+			if (byte === undefined) return { form: 'invalid' }
+			if (st.owed > 0) {
+				if (byte < st.low || byte > st.high) return { form: 'invalid' }
+				st.owed -= 1
+				if (st.owed > 0) {
 					st.low = 0x80
 					st.high = 0xbf
 				} else {
-					st.chars += st.astral ? 2 : 1
+					st.chars += 1
 					st.low = 0x80
 					st.high = 0xbf
-					st.astral = false
 				}
 			} else if (st.escape === 1) {
 				if (byte === 0x75) {
@@ -1118,10 +1128,10 @@ export class SchemaMask implements SchemaMaskInterface {
 					st.escape = 0
 					st.chars += 1
 				} else {
-					return { kind: 'invalid' }
+					return { form: 'invalid' }
 				}
 			} else if (st.escape >= 2) {
-				if (!matchesHexDigit(byte)) return { kind: 'invalid' }
+				if (!matchesHexDigit(byte)) return { form: 'invalid' }
 				if (st.escape < 5) {
 					st.escape += 1
 				} else {
@@ -1129,22 +1139,21 @@ export class SchemaMask implements SchemaMaskInterface {
 					st.chars += 1
 				}
 			} else if (byte === 0x22) {
-				return { kind: 'closing', prefixChars: st.chars, suffix: bytes.subarray(i + 1) }
+				return { form: 'closing', prefixChars: st.chars, suffix: bytes.subarray(i + 1) }
 			} else if (byte === 0x5c) {
 				st.escape = 1
 			} else if (byte >= 0x20 && byte <= 0x7f) {
 				st.chars += 1
 			} else {
 				const utf8 = parseUTF8Lead(byte)
-				if (utf8 === undefined) return { kind: 'invalid' }
-				st.pending = utf8[0]
+				if (utf8 === undefined) return { form: 'invalid' }
+				st.owed = utf8[0]
 				st.low = utf8[1]
 				st.high = utf8[2]
-				st.astral = utf8[3]
 			}
 		}
-		const units = st.chars + (st.escape > 0 ? 1 : 0) + (st.pending > 0 ? (st.astral ? 2 : 1) : 0)
-		return { kind: 'interior', units }
+		const units = st.chars + (st.escape > 0 ? 1 : 0) + (st.owed > 0 ? 1 : 0)
+		return { form: 'interior', units }
 	}
 
 	// Sets one bit per token id in a packed 32-bit bitset.
@@ -1267,7 +1276,7 @@ export class SchemaMask implements SchemaMaskInterface {
 									...(node.max === undefined ? {} : { max: node.max }),
 									length: 0,
 									escape: 0,
-									pending: 0,
+									owed: 0,
 									low: 0x80,
 									high: 0xbf,
 									astral: false,
@@ -1308,7 +1317,7 @@ export class SchemaMask implements SchemaMaskInterface {
 						min: 0,
 						length: 0,
 						escape: 0,
-						pending: 0,
+						owed: 0,
 						low: 0x80,
 						high: 0xbf,
 						astral: false,
@@ -1350,7 +1359,7 @@ export class SchemaMask implements SchemaMaskInterface {
 	): ReadonlyArray<readonly MaskFrame[]> {
 		const node = this.#grammar.nodes[nodeIndex]
 		if (node === undefined || node.form !== 'enum') return []
-		const continuing: number[] = []
+		const partial: number[] = []
 		const completed: Array<readonly MaskFrame[]> = []
 		for (const choice of choices) {
 			const literal = node.values[choice]
@@ -1358,13 +1367,13 @@ export class SchemaMask implements SchemaMaskInterface {
 			if (offset + 1 === literal.length) {
 				if (completed.length === 0) completed.push(rest)
 			} else {
-				continuing.push(choice)
+				partial.push(choice)
 			}
 		}
-		return continuing.length > 0
+		return partial.length > 0
 			? [
 					...completed,
-					[...rest, { phase: 'enum', node: nodeIndex, offset: offset + 1, choices: continuing }],
+					[...rest, { phase: 'enum', node: nodeIndex, offset: offset + 1, choices: partial }],
 				]
 			: completed
 	}
@@ -1375,18 +1384,15 @@ export class SchemaMask implements SchemaMaskInterface {
 		frame: Extract<MaskFrame, { readonly phase: 'string' }>,
 		byte: number,
 	): ReadonlyArray<readonly MaskFrame[]> {
-		if (frame.pending > 0) {
+		if (frame.owed > 0) {
 			if (byte < frame.low || byte > frame.high) return []
-			const remaining = frame.pending - 1
-			if (remaining > 0) {
-				return [[...rest, { ...frame, pending: remaining, low: 0x80, high: 0xbf }]]
+			const left = frame.owed - 1
+			if (left > 0) {
+				return [[...rest, { ...frame, owed: left, low: 0x80, high: 0xbf }]]
 			}
-			const nextLength = computeMaskLength(frame.length, frame.astral ? 2 : 1, frame.min, frame.max)
+			const nextLength = computeMaskLength(frame.length, 1, frame.min, frame.max)
 			return [
-				[
-					...rest,
-					{ ...frame, length: nextLength, pending: 0, low: 0x80, high: 0xbf, astral: false },
-				],
+				[...rest, { ...frame, length: nextLength, owed: 0, low: 0x80, high: 0xbf, astral: false }],
 			]
 		}
 		if (frame.escape === 1) {
@@ -1431,9 +1437,8 @@ export class SchemaMask implements SchemaMaskInterface {
 		}
 		const utf8 = parseUTF8Lead(byte)
 		if (utf8 === undefined) return []
-		const units = utf8[3] ? 2 : 1
-		if (frame.max !== undefined && frame.length + units > frame.max) return []
-		return [[...rest, { ...frame, pending: utf8[0], low: utf8[1], high: utf8[2], astral: utf8[3] }]]
+		if (frame.max !== undefined && frame.length + 1 > frame.max) return []
+		return [[...rest, { ...frame, owed: utf8[0], low: utf8[1], high: utf8[2], astral: utf8[3] }]]
 	}
 
 	// Steps a JSON number frame, extending the prefix or closing the number into its parent container.
@@ -1534,8 +1539,17 @@ export class SchemaMask implements SchemaMaskInterface {
 		const required = rawNode !== undefined && rawNode.form === 'object' ? rawNode.required : []
 		const additional = rawNode !== undefined && rawNode.form === 'object' ? rawNode.additional : -1
 		const max = rawNode !== undefined && rawNode.form === 'object' ? rawNode.max : undefined
+		const namesMax =
+			rawNode !== undefined && rawNode.form === 'object' ? rawNode.names?.max : undefined
 		const currentCount = frame.count ?? frame.seen.length
 		const withinMax = max === undefined || currentCount < max
+		const openCapacity =
+			additional !== false &&
+			(namesMax === undefined ||
+				namesMax > 0 ||
+				(!frame.seen.includes('') &&
+					rawNode?.form === 'object' &&
+					rawNode.refused?.includes('') !== true))
 		if (frame.spaces < this.#spaceLimit && matchesJSONSpace(byte)) {
 			return [[...rest, { ...frame, spaces: frame.spaces + 1 }]]
 		}
@@ -1546,7 +1560,17 @@ export class SchemaMask implements SchemaMaskInterface {
 				results.push(rest)
 			}
 			if (withinMax) {
-				results.push(...this.#startObjectKey(rest, frame, properties, required, additional, byte))
+				results.push(
+					...this.#startObjectKey(
+						rest,
+						frame,
+						properties,
+						required,
+						additional,
+						openCapacity,
+						byte,
+					),
+				)
 			}
 			return results
 		}
@@ -1573,28 +1597,35 @@ export class SchemaMask implements SchemaMaskInterface {
 			if (
 				byte === 0x2c &&
 				withinMax &&
-				(additional !== false || this.#findKeys(properties, required, frame.seen)[0].length > 0)
+				(openCapacity ||
+					this.#findKeys(properties, required, frame.seen, currentCount, max)[0].length > 0)
 			) {
 				return [[...rest, { ...frame, stage: 'comma', spaces: 0 }]]
 			}
 			return []
 		}
 		return withinMax
-			? this.#startObjectKey(rest, frame, properties, required, additional, byte)
+			? this.#startObjectKey(rest, frame, properties, required, additional, openCapacity, byte)
 			: []
 	}
 
-	// Finds the declared keys that can come next in the declared order: each key past the last one
-	// passed, up to the first required one, which `pending` reports.
+	// Finds the declared keys that can come next in declared order while reserving `max` budget
+	// slots for unseen required keys; `due` is true when a required key bounds the choice range.
 	#findKeys(
 		properties: ReadonlyArray<{ readonly name: string }>,
 		required: readonly string[],
 		seen: readonly string[],
-	): readonly [choices: readonly number[], pending: boolean] {
+		count: number,
+		max: number | undefined,
+	): readonly [choices: readonly number[], due: boolean] {
 		const start = properties.findLastIndex((prop) => seen.includes(prop.name)) + 1
 		const stop = properties.findIndex(
 			(prop, index) => index >= start && required.includes(prop.name),
 		)
+		const requiredLeft = required.filter((name) => !seen.includes(name)).length
+		if (max !== undefined && count + requiredLeft >= max) {
+			return stop !== -1 ? [[stop], true] : [[], false]
+		}
 		const end = stop === -1 ? properties.length : stop + 1
 		return [Array.from({ length: end - start }, (_, index) => start + index), stop !== -1]
 	}
@@ -1606,10 +1637,14 @@ export class SchemaMask implements SchemaMaskInterface {
 		properties: ReadonlyArray<{ readonly name: string }>,
 		required: readonly string[],
 		additional: number | false,
+		openCapacity: boolean,
 		byte: number,
 	): ReadonlyArray<readonly MaskFrame[]> {
-		const [choices, pending] = this.#findKeys(properties, required, frame.seen)
-		if (additional === false || pending) {
+		const currentCount = frame.count ?? frame.seen.length
+		const rawNode = frame.node === -1 ? undefined : this.#grammar.nodes[frame.node]
+		const max = rawNode !== undefined && rawNode.form === 'object' ? rawNode.max : undefined
+		const [choices, due] = this.#findKeys(properties, required, frame.seen, currentCount, max)
+		if (additional === false || due || !openCapacity) {
 			if (choices.length === 0) return []
 			return this.#stepKey([...rest, frame], frame.node, 0, choices, byte)
 		}
@@ -1622,7 +1657,7 @@ export class SchemaMask implements SchemaMaskInterface {
 					phase: 'openKey',
 					node: frame.node,
 					escape: 0,
-					pending: 0,
+					owed: 0,
 					low: 0x80,
 					high: 0xbf,
 					raw: '',
@@ -1644,7 +1679,7 @@ export class SchemaMask implements SchemaMaskInterface {
 		const parent = rest[rest.length - 1]
 		if (parent === undefined || parent.phase !== 'object') return []
 		const ancestors = rest.slice(0, -1)
-		const continuing: number[] = []
+		const partial: number[] = []
 		const completed: Array<readonly MaskFrame[]> = []
 		for (const choice of choices) {
 			const prop = node.properties[choice]
@@ -1666,13 +1701,13 @@ export class SchemaMask implements SchemaMaskInterface {
 					},
 				])
 			} else {
-				continuing.push(choice)
+				partial.push(choice)
 			}
 		}
-		return continuing.length > 0
+		return partial.length > 0
 			? [
 					...completed,
-					[...rest, { phase: 'key', node: nodeIndex, offset: offset + 1, choices: continuing }],
+					[...rest, { phase: 'key', node: nodeIndex, offset: offset + 1, choices: partial }],
 				]
 			: completed
 	}
@@ -1683,17 +1718,20 @@ export class SchemaMask implements SchemaMaskInterface {
 		frame: Extract<MaskFrame, { readonly phase: 'openKey' }>,
 		byte: number,
 	): ReadonlyArray<readonly MaskFrame[]> {
-		if (frame.pending > 0) {
+		if (frame.owed > 0) {
 			if (byte < frame.low || byte > frame.high) return []
+			const nextOwed = frame.owed - 1
+			const nextRaw = `${frame.raw}${String.fromCharCode(byte)}`
+			if (nextOwed === 0 && this.#isBlockedFullOpenKey(rest, frame.node, nextRaw)) return []
 			return [
 				[
 					...rest,
 					{
 						...frame,
-						pending: frame.pending - 1,
+						owed: nextOwed,
 						low: 0x80,
 						high: 0xbf,
-						raw: `${frame.raw}${String.fromCharCode(byte)}`,
+						raw: nextRaw,
 					},
 				],
 			]
@@ -1741,7 +1779,7 @@ export class SchemaMask implements SchemaMaskInterface {
 			if (
 				rawNode?.form === 'object' &&
 				rawNode.names !== undefined &&
-				parsed.length > rawNode.names.max
+				Array.from(parsed).length > rawNode.names.max
 			) {
 				return []
 			}
@@ -1753,7 +1791,7 @@ export class SchemaMask implements SchemaMaskInterface {
 			const max = rawNode !== undefined && rawNode.form === 'object' ? rawNode.max : undefined
 			const currentCount = parent.count ?? parent.seen.length
 			if (max !== undefined && currentCount >= max) return []
-			const [choices] = this.#findKeys(properties, required, parent.seen)
+			const [choices] = this.#findKeys(properties, required, parent.seen, currentCount, max)
 			const index = properties.findIndex((entry) => entry.name === parsed)
 			if (index !== -1 && !choices.includes(index)) return []
 			if (parent.seen.includes(parsed)) return []
@@ -1800,13 +1838,21 @@ export class SchemaMask implements SchemaMaskInterface {
 			) {
 				return []
 			}
-			return [[...rest, { ...frame, raw: `${frame.raw}${String.fromCharCode(byte)}` }]]
+			const nextRaw = `${frame.raw}${String.fromCharCode(byte)}`
+			if (
+				openNamesMax !== undefined &&
+				SchemaMask.#measureOpenKeyUnits(nextRaw) === openNamesMax &&
+				this.#isBlockedFullOpenKey(rest, frame.node, nextRaw)
+			) {
+				return []
+			}
+			return [[...rest, { ...frame, raw: nextRaw }]]
 		}
 		const utf8 = parseUTF8Lead(byte)
 		if (utf8 === undefined) return []
 		if (
 			openNamesMax !== undefined &&
-			SchemaMask.#measureOpenKeyUnits(frame.raw) + (utf8[3] ? 2 : 1) > openNamesMax
+			SchemaMask.#measureOpenKeyUnits(frame.raw) + 1 > openNamesMax
 		) {
 			return []
 		}
@@ -1815,7 +1861,7 @@ export class SchemaMask implements SchemaMaskInterface {
 				...rest,
 				{
 					...frame,
-					pending: utf8[0],
+					owed: utf8[0],
 					low: utf8[1],
 					high: utf8[2],
 					raw: `${frame.raw}${String.fromCharCode(byte)}`,
@@ -1824,13 +1870,67 @@ export class SchemaMask implements SchemaMaskInterface {
 		]
 	}
 
-	// Counts UTF-16 code units committed in an openKey raw JSON byte buffer (matching `#stepString`).
+	// Returns true when any blocked full-length key has the decoded `raw` prefix.
+	#hasBlockedPrefix(
+		rawNode: Extract<SchemaNode, { readonly form: 'object' }>,
+		parent: Extract<MaskFrame, { readonly phase: 'object' }>,
+		raw: string,
+		namesMax: number,
+	): boolean {
+		const decoded = SchemaMask.#decoder.decode(Uint8Array.from(raw, (char) => char.charCodeAt(0)))
+		const currentCount = parent.count ?? parent.seen.length
+		const [choices] = this.#findKeys(
+			rawNode.properties,
+			rawNode.required,
+			parent.seen,
+			currentCount,
+			rawNode.max,
+		)
+		const blocked = new Set<string>([...parent.seen, ...(rawNode.refused ?? [])])
+		for (let i = 0; i < rawNode.properties.length; i += 1) {
+			const prop = rawNode.properties[i]
+			if (prop !== undefined && !choices.includes(i)) blocked.add(prop.name)
+		}
+		for (const name of blocked) {
+			if (Array.from(name).length === namesMax && name.startsWith(decoded)) return true
+		}
+		return false
+	}
+
+	// Returns true when `nextRaw` completes a blocked key exactly at `names.max`.
+	#isBlockedFullOpenKey(rest: readonly MaskFrame[], nodeIndex: number, nextRaw: string): boolean {
+		const rawNode = nodeIndex === -1 ? undefined : this.#grammar.nodes[nodeIndex]
+		if (rawNode === undefined || rawNode.form !== 'object' || rawNode.names === undefined) {
+			return false
+		}
+		const parent = rest[rest.length - 1]
+		if (parent === undefined || parent.phase !== 'object') return false
+		if (SchemaMask.#measureOpenKeyUnits(nextRaw) !== rawNode.names.max) return false
+		const decoded = SchemaMask.#decoder.decode(
+			Uint8Array.from(nextRaw, (char) => char.charCodeAt(0)),
+		)
+		const parsed = parseJSON(`"${decoded}"`)
+		if (typeof parsed !== 'string') return false
+		if (rawNode.refused?.includes(parsed) === true || parent.seen.includes(parsed)) return true
+		const currentCount = parent.count ?? parent.seen.length
+		const [choices] = this.#findKeys(
+			rawNode.properties,
+			rawNode.required,
+			parent.seen,
+			currentCount,
+			rawNode.max,
+		)
+		const index = rawNode.properties.findIndex((entry) => entry.name === parsed)
+		return index !== -1 && !choices.includes(index)
+	}
+
+	// Counts Unicode code points committed in an openKey raw JSON byte buffer (matching `#stepString`).
 	static #measureOpenKeyUnits(raw: string): number {
-		const scan = { units: 0, escape: 0, pending: 0 }
+		const scan = { units: 0, escape: 0, owed: 0 }
 		for (let index = 0; index < raw.length; index += 1) {
 			const byte = raw.charCodeAt(index)
-			if (scan.pending > 0) {
-				scan.pending -= 1
+			if (scan.owed > 0) {
+				scan.owed -= 1
 				continue
 			}
 			if (scan.escape === 1) {
@@ -1852,8 +1952,8 @@ export class SchemaMask implements SchemaMaskInterface {
 			}
 			const utf8 = parseUTF8Lead(byte)
 			if (utf8 === undefined) continue
-			scan.units += utf8[3] ? 2 : 1
-			scan.pending = utf8[0]
+			scan.units += 1
+			scan.owed = utf8[0]
 		}
 		return scan.units
 	}
@@ -2061,7 +2161,7 @@ export class SchemaMask implements SchemaMaskInterface {
 					top.length >= top.max &&
 					top.length >= top.min &&
 					top.escape === 0 &&
-					top.pending === 0
+					top.owed === 0
 				) {
 					return Uint8Array.of(0x22)
 				}
@@ -2100,19 +2200,28 @@ export class SchemaMask implements SchemaMaskInterface {
 				const additional =
 					rawNode !== undefined && rawNode.form === 'object' ? rawNode.additional : -1
 				const max = rawNode !== undefined && rawNode.form === 'object' ? rawNode.max : undefined
+				const namesMax =
+					rawNode !== undefined && rawNode.form === 'object' ? rawNode.names?.max : undefined
 				const currentCount = top.count ?? top.seen.length
 				const allRequired = required.every((name) => top.seen.includes(name))
 				if (top.stage === 'colon') return Uint8Array.of(0x3a)
 				if (top.stage === 'beforeValue') return this.#forcedForValueNode(top.active ?? -1)
-				const [choices, pending] = this.#findKeys(properties, required, top.seen)
+				const [choices, due] = this.#findKeys(properties, required, top.seen, currentCount, max)
+				const openCapacity =
+					additional !== false &&
+					(namesMax === undefined ||
+						namesMax > 0 ||
+						(!top.seen.includes('') &&
+							rawNode?.form === 'object' &&
+							rawNode.refused?.includes('') !== true))
 				const canAddMore =
-					(max === undefined || currentCount < max) && (additional !== false || choices.length > 0)
+					(max === undefined || currentCount < max) && (openCapacity || choices.length > 0)
 				if (top.stage !== 'comma' && allRequired) {
 					return canAddMore ? undefined : Uint8Array.of(0x7d)
 				}
 				if (!canAddMore) return undefined
 				if (top.stage === 'after') return Uint8Array.of(0x2c)
-				if (additional !== false && !pending) return Uint8Array.of(0x22)
+				if (openCapacity && !due) return Uint8Array.of(0x22)
 				return computeCommonPrefixBytes(
 					choices.flatMap((choice) => properties[choice]?.bytes ?? []),
 				)

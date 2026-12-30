@@ -304,13 +304,7 @@ export class InferProvider implements InferProviderInterface {
 				adapters: optionalOption((value): value is Readonly<Record<string, AdapterInterface>> =>
 					isRecord(value),
 				),
-				mask: optionalOption((value): value is { readonly compact?: boolean } => {
-					if (!isRecord(value)) return false
-					for (const key of Object.keys(value)) {
-						if (key !== 'compact') return false
-					}
-					return value['compact'] === undefined || isBoolean(value['compact'])
-				}),
+				mask: optionalOption((value): value is { readonly compact?: boolean } => isRecord(value)),
 			} satisfies OptionFieldsFor<InferProviderOptions>,
 			{
 				door: 'InferProvider',
@@ -335,6 +329,24 @@ export class InferProvider implements InferProviderInterface {
 					checkSamplerOptions(candidate.sampler ?? {})
 					checkProviderOptions(candidate)
 					checkImageChatOptions(candidate)
+					if (candidate.mask !== undefined) {
+						resolveOptions(
+							candidate.mask,
+							{ compact: defaultOption(isBoolean, false) },
+							{
+								door: 'InferProvider',
+								refuse: (fault) => {
+									const field = fault.key === undefined ? 'mask' : `mask.${fault.key}`
+									const cause = optionFaultToError({ ...fault, key: field }, 'InferProvider')
+									return new InferError(cause.message, {
+										code: 'ARGUMENT',
+										context: { field },
+										cause,
+									})
+								},
+							},
+						)
+					}
 					if (
 						candidate.adapters !== undefined &&
 						Object.keys(candidate.adapters).length > 0 &&

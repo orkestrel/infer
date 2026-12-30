@@ -16050,6 +16050,12 @@ export const SCHEMA_MASK_SPLITS = Object.freeze(['whole', 'mid', 'multibyte'] as
 /** Lists the decoding steps covered in `tests/fixtures/matrices/schemaMask.md`. */
 export const SCHEMA_MASK_STEPS = Object.freeze(['opening', 'interior', 'closing'] as const)
 
+/** Lists the `compact` option values covered in `tests/fixtures/matrices/schemaMask.md`. */
+export const SCHEMA_MASK_COMPACTS = Object.freeze([false, true] as const)
+
+/** Lists the `forced` option values covered in `tests/fixtures/matrices/schemaMask.md`. */
+export const SCHEMA_MASK_FORCEDS = Object.freeze([false, true] as const)
+
 /**
  * Creates a byte-level BPE `Tokenizer` with all 256 raw single-byte tokens, multi-byte JSON piece
  * tokens, split UTF-8 fragments, and an end-of-generation control token.
@@ -16139,15 +16145,17 @@ export function createBpeSchemaTokenizer(
 }
 
 /**
- * Evaluates one `(construct, split, step)` cell of `tests/fixtures/matrices/schemaMask.md`
+ * Evaluates one `(construct, split, step, compact, forced)` cell of `tests/fixtures/matrices/schemaMask.md`
  * against real `compileSchemaGrammar` and `SchemaMask` executions, returning a `MatrixCase`.
  */
 export function observeSchemaMaskMatrixCase(
 	construct: (typeof SCHEMA_MASK_CONSTRUCTS)[number],
 	split: (typeof SCHEMA_MASK_SPLITS)[number],
 	step: (typeof SCHEMA_MASK_STEPS)[number],
+	compact = false,
+	forced = false,
 ): MatrixCase {
-	const subject = { construct, split, step }
+	const subject = { construct, split, step, compact, forced }
 	if (construct === 'unsatisfiable') {
 		const schema: SchemaDocument =
 			split === 'whole'
@@ -16163,11 +16171,14 @@ export function observeSchemaMaskMatrixCase(
 		const error = captureError(() => compileSchemaGrammar(schema))
 		const refused = isInferError(error) && error.code === 'ARGUMENT'
 		return {
-			label: `${construct}/${split}/${step}`,
+			label: `${construct}/${split}/${step}/${compact}/${forced}`,
 			subject,
 			observed: {
 				outcome: refused ? 'refused' : 'admitted',
 				validity: 'absent',
+				space: 'absent',
+				forcing: 'absent',
+				cacheSlot: 'absent',
 			},
 		}
 	}
@@ -16299,7 +16310,7 @@ export function observeSchemaMaskMatrixCase(
 									interiorAt: 1,
 								}
 	const grammar = compileSchemaGrammar(spec.schema)
-	const mask = createSchemaMask({ grammar, tokenizer, vocabulary })
+	const mask = createSchemaMask({ grammar, tokenizer, vocabulary, compact, forced })
 	const count =
 		step === 'opening'
 			? 0
@@ -16320,12 +16331,19 @@ export function observeSchemaMaskMatrixCase(
 	const parsed = parseJSON(prefixText)
 	const contract = createContract(schemaToShape(spec.schema))
 	const contractValid = parsed !== undefined && admitValue(contract, parsed).success
+	const gapLogits = new Float32Array(vocabulary)
+	mask.mask(mask.clear(), gapLogits)
+	const spaceAllowed = gapLogits[0x20] !== Number.NEGATIVE_INFINITY
+	const forceDisabled = !mask.forced && mask.force(state) === undefined
 	return {
-		label: `${construct}/${split}/${step}`,
+		label: `${construct}/${split}/${step}/${compact}/${forced}`,
 		subject,
 		observed: {
 			outcome: endAdmitted && mask.accepts(state) ? 'admitted' : 'masked',
 			validity: step === 'closing' && contractValid ? 'valid' : 'incomplete',
+			space: spaceAllowed ? 'bounded' : 'zero',
+			forcing: forceDisabled ? 'disabled' : mask.forced ? 'enabled' : 'disabled',
+			cacheSlot: mask.compact ? 'one' : 'zero',
 		},
 	}
 }
@@ -24078,5 +24096,44 @@ export function createRecordingPort(port: MessagePort): {
 		},
 		adapt,
 		batchWithBuffer,
+	}
+}
+
+/** Creates a minimal `ForwardPort` double that records listener removal and destroy request order. */
+export function createDestroyOrderPort(
+	events: string[],
+	listeners: Set<(event: MessageEvent) => void>,
+): {
+	readonly postMessage: (message: unknown) => void
+	readonly addEventListener: (type: 'message', listener: (event: MessageEvent) => void) => void
+	readonly removeEventListener: (type: 'message', listener: (event: MessageEvent) => void) => void
+	readonly start: () => void
+	readonly close: () => void
+} {
+	return {
+		postMessage: (message: unknown) => {
+			if (isForwardRequest(message) && message.command === 'destroy') {
+				events.push('postedDestroy')
+				const id = message.id
+				queueMicrotask(() => {
+					for (const listener of listeners) {
+						listener(
+							new MessageEvent('message', {
+								data: { id, outcome: 'value', value: undefined },
+							}),
+						)
+					}
+				})
+			}
+		},
+		addEventListener: (_type: 'message', listener: (event: MessageEvent) => void) => {
+			listeners.add(listener)
+		},
+		removeEventListener: (_type: 'message', listener: (event: MessageEvent) => void) => {
+			events.push('removedListener')
+			listeners.delete(listener)
+		},
+		start: () => undefined,
+		close: () => undefined,
 	}
 }

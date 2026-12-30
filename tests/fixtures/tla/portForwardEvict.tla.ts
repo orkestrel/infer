@@ -1,10 +1,7 @@
-// Model: PortForward <-> ForwardWorker multi-binding (bindingLimit = 2) adapt (A->B->A) & evict(A)
-// Traces:
-// - src/core/forwards/PortForward.ts (PortForward.batch, adapt, evict)
-// - src/core/forwards/ForwardWorker.ts (ForwardWorker.#adapt, #evict, #dispatch)
-//
-// Bounds:
-// - 1 batch call (b0), 2 adapt calls (A->B, B->A), 1 evict (adapter A), bindingLimit = 2
+// Traces: src/core/forwards/PortForward.ts:516-596
+// Traces: src/core/forwards/PortForward.ts:664-750
+// Traces: src/core/forwards/ForwardWorker.ts:559-578
+// Traces: src/core/forwards/ForwardWorker.ts:734-790
 
 interface PortForwardEvictState {
 	clientPage: boolean
@@ -19,6 +16,7 @@ interface PortForwardEvictState {
 	b0Seq: number
 	b0Epoch: number
 	b0SentBuf: boolean
+	b0AppliedAtEpoch: 'none' | 'same' | 'stale'
 	ad0Phase: 'idle' | 'sent' | 'workerOk' | 'done'
 	ad0Seq: number
 	ad1Phase: 'idle' | 'sent' | 'workerOk' | 'done'
@@ -28,7 +26,6 @@ interface PortForwardEvictState {
 	evSeq: number
 	silentZeroPageRead: boolean
 	staleEvictHit: boolean
-	staleEpochCache: boolean
 }
 
 const state: PortForwardEvictState = {
@@ -44,6 +41,7 @@ const state: PortForwardEvictState = {
 	b0Seq: 0,
 	b0Epoch: 0,
 	b0SentBuf: false,
+	b0AppliedAtEpoch: 'none',
 	ad0Phase: 'idle',
 	ad0Seq: 0,
 	ad1Phase: 'idle',
@@ -53,7 +51,6 @@ const state: PortForwardEvictState = {
 	evSeq: 0,
 	silentZeroPageRead: false,
 	staleEvictHit: false,
-	staleEpochCache: false,
 }
 
 export function clientSendBatch(): void {
@@ -76,8 +73,10 @@ export function workerRunBatch(): void {
 export function clientFinishBatch(): void {
 	if (state.b0Phase !== 'workerOk' || state.b0Seq !== state.replyNext) return
 	state.replyNext += 1
+	const epochMatches = state.clientEpoch === state.b0Epoch
 	if (state.clientEpoch === state.b0Epoch) {
 		state.clientPage = true
+		state.b0AppliedAtEpoch = epochMatches ? 'same' : 'stale'
 	}
 	state.b0Phase = 'done'
 }
@@ -85,7 +84,6 @@ export function clientFinishBatch(): void {
 export function clientSendAdapt(target: 'B' | 'A'): void {
 	if (target === 'B') {
 		if (state.ad0Phase !== 'idle') return
-		// bindingLimit = 2: adapt increments clientEpoch without clearing surviving cache bindings.
 		state.clientEpoch += 1
 		state.ad0Seq = state.nextSeq
 		state.nextSeq += 1
@@ -125,9 +123,6 @@ export function clientFinishAdapt(target: 'B' | 'A'): void {
 		state.clientPoolA = true
 		state.ad1Phase = 'done'
 	}
-	if (state.b0Phase === 'done' && state.b0Epoch !== state.clientEpoch && !state.workerPage) {
-		state.staleEpochCache = true
-	}
 }
 
 export function clientSendEvict(): void {
@@ -160,5 +155,5 @@ export function noStaleEvictHit(): boolean {
 }
 
 export function noStaleEpochCache(): boolean {
-	return !state.staleEpochCache
+	return state.b0AppliedAtEpoch !== 'stale'
 }

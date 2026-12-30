@@ -106,7 +106,9 @@ import {
 	JPEG_CHAT_REPLY,
 } from '../../setup.js'
 import { decodeBase64, encodeHex } from '@orkestrel/codec'
+import { createLogicalReasoner, createReason } from '@orkestrel/reason'
 import {
+	buildMatrixDefinition,
 	createRecorder,
 	filterMatrixDistinct,
 	renderMatrixFindings,
@@ -114,6 +116,7 @@ import {
 	scanMatrix,
 	scanMatrixCases,
 	scanMatrixIdle,
+	scanMatrixReason,
 	scanMatrixSilent,
 	scanMatrixSpoken,
 	scanMatrixUnlisted,
@@ -771,6 +774,9 @@ describe('browserRouting decision matrix, in Chromium', () => {
 		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'upstream'))).toBe('')
 		expect(renderMatrixFindings(scanMatrixSilent(matrix, subjects, 'result'))).toBe('')
 		expect(renderMatrixFindings(scanMatrixIdle(matrix, subjects))).toBe('')
+		const reasonEngine = createReason({ reasoners: [createLogicalReasoner()] })
+		expect(buildMatrixDefinition(matrix, 'today').rules).toHaveLength(10)
+		expect(renderMatrixFindings(scanMatrixReason(matrix, subjects, reasonEngine, 'today'))).toBe('')
 	})
 
 	it('catches planted routing, corruption, and matrix defects in negative controls', async () => {

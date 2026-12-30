@@ -1,7 +1,9 @@
 import type { JSONSchema } from '@orkestrel/contract'
 import type { SchemaDocument, TokenizerInterface } from '@src/core'
 import { admitValue, attempt, createContract, parseJSON, schemaToShape } from '@orkestrel/contract'
+import { createLogicalReasoner, createReason } from '@orkestrel/reason'
 import {
+	buildMatrixDefinition,
 	captureError,
 	filterMatrixDistinct,
 	invokeUnchecked,
@@ -11,6 +13,7 @@ import {
 	scanMatrix,
 	scanMatrixCases,
 	scanMatrixIdle,
+	scanMatrixReason,
 	scanMatrixSilent,
 	scanMatrixUnlisted,
 } from '@orkestrel/test'
@@ -31,7 +34,9 @@ import {
 	createSchemaTestTokenizer,
 	observeSchemaMaskMatrixCase,
 	runConstrainedSampling,
+	SCHEMA_MASK_COMPACTS,
 	SCHEMA_MASK_CONSTRUCTS,
+	SCHEMA_MASK_FORCEDS,
 	SCHEMA_MASK_SPLITS,
 	SCHEMA_MASK_STEPS,
 } from '../../../setup.js'
@@ -905,18 +910,26 @@ describe('SchemaMask refused keys', () => {
 })
 
 describe('SchemaMask matrix', () => {
-	it('passes parseMatrix, scanMatrix, scanMatrixUnlisted, scanMatrixCases, scanMatrixIdle, and scanMatrixSilent with zero findings', () => {
+	it('passes parseMatrix, scanMatrix, scanMatrixUnlisted, scanMatrixCases, scanMatrixIdle, scanMatrixSilent, and scanMatrixReason with zero findings', () => {
 		const matrix = parseMatrix('schemaMask', SCHEMA_MASK_MATRIX_TEXT)
 		expect(matrix.findings).toStrictEqual([])
 		expect(scanMatrix(matrix)).toStrictEqual([])
 		expect(scanMatrixUnlisted(matrix, 'construct', SCHEMA_MASK_CONSTRUCTS)).toStrictEqual([])
 		expect(scanMatrixUnlisted(matrix, 'split', SCHEMA_MASK_SPLITS)).toStrictEqual([])
 		expect(scanMatrixUnlisted(matrix, 'step', SCHEMA_MASK_STEPS)).toStrictEqual([])
+		expect(scanMatrixUnlisted(matrix, 'compact', SCHEMA_MASK_COMPACTS)).toStrictEqual([])
+		expect(scanMatrixUnlisted(matrix, 'forced', SCHEMA_MASK_FORCEDS)).toStrictEqual([])
 
 		const cases = filterMatrixDistinct(
 			SCHEMA_MASK_CONSTRUCTS.flatMap((construct) =>
 				SCHEMA_MASK_SPLITS.flatMap((split) =>
-					SCHEMA_MASK_STEPS.map((step) => observeSchemaMaskMatrixCase(construct, split, step)),
+					SCHEMA_MASK_STEPS.flatMap((step) =>
+						SCHEMA_MASK_COMPACTS.flatMap((compact) =>
+							SCHEMA_MASK_FORCEDS.map((forced) =>
+								observeSchemaMaskMatrixCase(construct, split, step, compact, forced),
+							),
+						),
+					),
 				),
 			),
 		)
@@ -926,6 +939,12 @@ describe('SchemaMask matrix', () => {
 		expect(scanMatrixIdle(matrix, subjects, 'today')).toStrictEqual([])
 		expect(scanMatrixSilent(matrix, subjects, 'outcome', 'today')).toStrictEqual([])
 		expect(scanMatrixSilent(matrix, subjects, 'validity', 'today')).toStrictEqual([])
+		expect(scanMatrixSilent(matrix, subjects, 'space', 'today')).toStrictEqual([])
+		expect(scanMatrixSilent(matrix, subjects, 'forcing', 'today')).toStrictEqual([])
+		expect(scanMatrixSilent(matrix, subjects, 'cacheSlot', 'today')).toStrictEqual([])
+		const reasonEngine = createReason({ reasoners: [createLogicalReasoner()] })
+		expect(buildMatrixDefinition(matrix, 'today').rules).toHaveLength(9)
+		expect(scanMatrixReason(matrix, subjects, reasonEngine, 'today')).toStrictEqual([])
 		expect(
 			resolveMatrix(
 				matrix,
@@ -933,14 +952,22 @@ describe('SchemaMask matrix', () => {
 					construct: 'object',
 					split: 'multibyte',
 					step: 'closing',
+					compact: true,
+					forced: true,
 				},
 				'today',
 			),
-		).toStrictEqual({ outcome: 'admitted', validity: 'valid' })
+		).toStrictEqual({
+			outcome: 'admitted',
+			validity: 'valid',
+			space: 'zero',
+			forcing: 'enabled',
+			cacheSlot: 'one',
+		})
 	})
 
 	it('reports findings on planted conflicting matrix rows and unlisted constructs', () => {
-		const conflictedText = `${SCHEMA_MASK_MATRIX_TEXT.trimEnd()}\n| schemaMask-99 | object | whole | opening | admitted | valid | Planted conflict. | holds | |\n`
+		const conflictedText = `${SCHEMA_MASK_MATRIX_TEXT.trimEnd()}\n| schemaMask-99 | object | whole | opening | false | false | admitted | valid | bounded | disabled | zero | Planted conflict. | holds | |\n`
 		const conflicted = parseMatrix('schemaMask', conflictedText)
 		expect(scanMatrix(conflicted).length).toBeGreaterThan(0)
 		const matrix = parseMatrix('schemaMask', SCHEMA_MASK_MATRIX_TEXT)
@@ -2282,5 +2309,126 @@ describe('SchemaMask vocabulary index WeakMap cache and multi-mask isolation', (
 		expect(((keyBits[0x22 >>> 5] ?? 0) & (1 << (0x22 & 31))) !== 0).toBe(true)
 		expect(((keyBits[0x64 >>> 5] ?? 0) & (1 << (0x64 & 31))) !== 0).toBe(false)
 		expect(captureError(() => mask.advance(fullKey, 0x64))).toMatchObject({ code: 'ARGUMENT' })
+	})
+
+	it('rejects typeless maxProperties/propertyNames, prevents optional-before-required deadlock, handles names.max=0, counts code points, and blocks duplicate-key dead ends', () => {
+		const { tokenizer, vocabulary } = createSchemaTestTokenizer()
+		// 5a: typeless schemas with maxProperties or propertyNames are validated and inferred as objects.
+		expect(captureError(() => compileSchemaGrammar({ maxProperties: -1 }))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		expect(
+			captureError(() => compileSchemaGrammar({ propertyNames: { pattern: '^[a-z]+$' } })),
+		).toMatchObject({ code: 'ARGUMENT' })
+		expect(
+			captureError(() => compileSchemaGrammar({ type: 'string', maxProperties: Number.NaN })),
+		).toMatchObject({ code: 'ARGUMENT' })
+		const maxPropsGrammar = compileSchemaGrammar({ maxProperties: 2 })
+		expect(maxPropsGrammar.nodes[maxPropsGrammar.root]?.form).toBe('object')
+		expect(
+			captureError(() =>
+				compileSchemaGrammar({
+					type: 'object',
+					properties: { ab: { type: 'string' } },
+					required: ['ab'],
+					propertyNames: { maxLength: 1 },
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+
+		// 5b: required key budget reservation prevents optional-before-required deadlock.
+		const reserved = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'object',
+				properties: { a: { type: 'string' }, b: { type: 'string' } },
+				required: ['b'],
+				additionalProperties: false,
+				maxProperties: 1,
+			}),
+			tokenizer,
+			vocabulary,
+		})
+		const openReserved = reserved.advance(reserved.clear(), 0x7b)
+		const openReservedLogits = new Float32Array(vocabulary)
+		reserved.mask(openReserved, openReservedLogits)
+		expect(openReservedLogits[0x22]).toBe(0)
+		expect(
+			captureError(() =>
+				Array.from(UTF8_ENCODER.encode('{"a":"x"')).reduce(
+					(s, b) => reserved.advance(s, b),
+					reserved.clear(),
+				),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+		})
+		const okReserved = Array.from(UTF8_ENCODER.encode('{"b":"x"}')).reduce(
+			(s, b) => reserved.advance(s, b),
+			reserved.clear(),
+		)
+		expect(reserved.accepts(okReserved)).toBe(true)
+		expect(
+			captureError(() =>
+				compileSchemaGrammar({
+					type: 'object',
+					required: ['b'],
+					additionalProperties: { type: 'string' },
+					maxProperties: 1,
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+
+		// 5c: propertyNames.maxLength: 0 blocks comma after the sole empty key "".
+		const zeroKey = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'object',
+				additionalProperties: { type: 'string' },
+				propertyNames: { maxLength: 0 },
+			}),
+			tokenizer,
+			vocabulary,
+		})
+		const afterEmpty = Array.from(UTF8_ENCODER.encode('{"":"x"')).reduce(
+			(s, b) => zeroKey.advance(s, b),
+			zeroKey.clear(),
+		)
+		const zeroKeyLogits = new Float32Array(vocabulary)
+		zeroKey.mask(afterEmpty, zeroKeyLogits)
+		expect(zeroKeyLogits[0x2c]).toBe(Number.NEGATIVE_INFINITY)
+		expect(zeroKeyLogits[0x7d]).toBe(0)
+
+		// INF-01: astral code points count as 1 in both propertyNames.maxLength and string maxLength.
+		const astralKey = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'object',
+				additionalProperties: { type: 'string', maxLength: 1 },
+				propertyNames: { maxLength: 1 },
+			}),
+			tokenizer,
+			vocabulary,
+		})
+		const astralState = Array.from(UTF8_ENCODER.encode('{"😀":"😀"}')).reduce(
+			(s, b) => astralKey.advance(s, b),
+			astralKey.clear(),
+		)
+		expect(astralKey.accepts(astralState)).toBe(true)
+
+		// Duplicate-key dead end at propertyNames.maxLength: after {"ab":"x","ab, quote must be blocked.
+		const dupMask = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'object',
+				additionalProperties: { type: 'string' },
+				propertyNames: { maxLength: 2 },
+			}),
+			tokenizer,
+			vocabulary,
+		})
+		const dupState = Array.from(UTF8_ENCODER.encode('{"ab":"x","a')).reduce(
+			(s, b) => dupMask.advance(s, b),
+			dupMask.clear(),
+		)
+		const dupLogits = new Float32Array(vocabulary)
+		dupMask.mask(dupState, dupLogits)
+		expect(dupLogits[0x62]).toBe(Number.NEGATIVE_INFINITY)
 	})
 })
