@@ -1,10 +1,6 @@
-// Model: Bounded LRU cache for compileSchemaGrammar and ChatTemplate.#treeCache
-// Traces:
-// - src/core/compilers.ts (compileSchemaGrammar)
-// - src/core/chats/ChatTemplate.ts (ChatTemplate.#treeCache)
-//
-// Bounds:
-// - LRU_CAP = 2, 3 distinct keys (kA, kB, kC), MAX_OPS = 6
+// Traces: src/core/compilers.ts:88-135
+// Traces: src/core/chats/ChatTemplate.ts:111-128
+// Bounds: LRU_CAP = 2, 3 distinct keys (kA, kB, kC), MAX_OPS = 6
 
 const LRU_CAP = 2
 const MAX_OPS = 6

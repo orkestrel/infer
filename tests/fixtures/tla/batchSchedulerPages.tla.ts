@@ -1,11 +1,5 @@
-// Model: BatchScheduler paged KV refcounts, CoW cloning, prefix cache, and slot release
-// Traces:
-// - src/core/schedulers/BatchScheduler.ts (BatchScheduler.#runStep, #purgeAborted, #admitWaiting, #matchPrefix, #cachePrefixBlocks, #insertPrefixNode, #evictAttentionNodes, #clearPrefixes, #preparePages, #allocatePage, #retainPage, #releasePage, #clonePageForCow, #releaseSlot)
-//
-// Bounds:
-// - NUM_PAGES = 4
-// - prefixCap = 1
-// - 2 active slots (s0, s1), 2 prompt tags (A = 1, B = 2)
+// Traces: src/core/schedulers/BatchScheduler.ts:1907-1999
+// Bounds: NUM_PAGES = 4, prefixCap = 1, 2 active slots (s0, s1), 2 prompt tags (A = 1, B = 2)
 
 const NUM_PAGES = 4
 

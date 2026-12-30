@@ -1,26 +1,24 @@
-// Model: BatchScheduler step, drive loop, and adapter fence while caller code runs inside a step
-// Traces:
-// - src/core/schedulers/BatchScheduler.ts:443-538 (predict, generate)
-// - src/core/schedulers/BatchScheduler.ts:634-694 (adapt)
-// - src/core/schedulers/BatchScheduler.ts:788-798 (#serialize)
-// - src/core/schedulers/BatchScheduler.ts:801-829 (#pull)
-// - src/core/schedulers/BatchScheduler.ts:832-856 (#deliver)
-// - src/core/schedulers/BatchScheduler.ts:859-881 (#rejectPending)
-// - src/core/schedulers/BatchScheduler.ts:884-902 (#bindAbort)
-// - src/core/schedulers/BatchScheduler.ts:906-923 (#cancelJob)
-// - src/core/schedulers/BatchScheduler.ts:926-955 (#scheduleDrive, #drive)
-// - src/core/schedulers/BatchScheduler.ts:959-964 (#yieldConsumers)
-// - src/core/schedulers/BatchScheduler.ts:977-989 (#hasDemand)
-// - src/core/schedulers/BatchScheduler.ts:992-1024 (#drainActive, #notifyDrained)
-// - src/core/schedulers/BatchScheduler.ts:1029-1320 (#runStep, #purgeAborted)
-// - src/core/schedulers/BatchScheduler.ts:1324-1346 (#releaseHeld)
-// - src/core/schedulers/BatchScheduler.ts:1349-1355 (#holds)
-// - src/core/schedulers/BatchScheduler.ts:1359-1447 (#drainForced)
-// - src/core/schedulers/BatchScheduler.ts:1451-1502 (#admitWaiting)
-// - src/core/schedulers/BatchScheduler.ts:1628-1744 (#cachePrefixBlocks, #insertPrefixNode)
-// - src/core/schedulers/BatchScheduler.ts:1747-1779 (#evictBindings, #evictPrefixes)
-// - src/core/schedulers/BatchScheduler.ts:1972-1979 (#releaseSlot)
-// - src/core/schedulers/BatchScheduler.ts:2065-2184 (caller code guards)
+// Traces: src/core/schedulers/BatchScheduler.ts:443-538
+// Traces: src/core/schedulers/BatchScheduler.ts:634-694
+// Traces: src/core/schedulers/BatchScheduler.ts:788-798
+// Traces: src/core/schedulers/BatchScheduler.ts:801-829
+// Traces: src/core/schedulers/BatchScheduler.ts:832-856
+// Traces: src/core/schedulers/BatchScheduler.ts:859-881
+// Traces: src/core/schedulers/BatchScheduler.ts:884-902
+// Traces: src/core/schedulers/BatchScheduler.ts:906-923
+// Traces: src/core/schedulers/BatchScheduler.ts:926-955
+// Traces: src/core/schedulers/BatchScheduler.ts:959-964
+// Traces: src/core/schedulers/BatchScheduler.ts:977-989
+// Traces: src/core/schedulers/BatchScheduler.ts:992-1024
+// Traces: src/core/schedulers/BatchScheduler.ts:1029-1320
+// Traces: src/core/schedulers/BatchScheduler.ts:1324-1346
+// Traces: src/core/schedulers/BatchScheduler.ts:1349-1355
+// Traces: src/core/schedulers/BatchScheduler.ts:1359-1447
+// Traces: src/core/schedulers/BatchScheduler.ts:1451-1502
+// Traces: src/core/schedulers/BatchScheduler.ts:1628-1744
+// Traces: src/core/schedulers/BatchScheduler.ts:1747-1779
+// Traces: src/core/schedulers/BatchScheduler.ts:1972-1979
+// Traces: src/core/schedulers/BatchScheduler.ts:2065-2184
 //
 // Bounds:
 // - 2 jobs (0, 1), 2 pages and 2 prefix nodes per job

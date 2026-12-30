@@ -1,11 +1,6 @@
-// Model: BatchScheduler hybrid delta-snapshot eviction and orphan pruning
-// Traces:
-// - src/core/schedulers/BatchScheduler.ts (BatchScheduler.#insertPrefixNode, #evictHybridSnapshots, #pruneHybridOrphans, #clearPrefixes)
-//
-// Bounds:
-// - 3-node radix tree: n0 (root, page 0), n1 (child of n0, page 1), n2 (root, page 2)
-// - prefixCap = 1
-// - MAX_OPS = 8
+// Traces: src/core/schedulers/BatchScheduler.ts:1734-1799
+// Traces: src/core/schedulers/BatchScheduler.ts:1801-1915
+// Bounds: 3-node radix tree n0 (root, p0), n1 (child of n0, p1), n2 (root, p2), prefixCap = 1, MAX_OPS = 8
 
 const MAX_OPS = 8
 

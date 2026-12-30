@@ -1,13 +1,7 @@
-// Model: InferProvider.stream generator lease cleanup
-// Traces:
-// - src/core/providers/InferProvider.ts (InferProvider.stream)
-// - src/core/pools/BackbonePool.ts (BackbonePool.generate)
-// - src/core/schedulers/BatchScheduler.ts (BatchScheduler.generate)
-//
-// Bounds:
-// - POOL_SLOTS = 2
-// - MAX_REQUESTS = 2
-// - MAX_TOKENS = 2
+// Traces: src/core/providers/InferProvider.ts:543-630
+// Traces: src/core/pools/BackbonePool.ts:266-296
+// Traces: src/core/schedulers/BatchScheduler.ts:443-538
+// Bounds: POOL_SLOTS = 2, MAX_REQUESTS = 2, MAX_TOKENS = 2
 
 const POOL_SLOTS = 2
 const MAX_REQUESTS = 2

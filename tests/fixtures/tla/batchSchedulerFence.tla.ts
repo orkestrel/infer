@@ -1,11 +1,9 @@
-// Model: BatchScheduler adapt fence, #serialize, destroy, and #runStep interleavings
-// Traces:
-// - src/core/schedulers/BatchScheduler.ts (BatchScheduler.adapt, destroy, #serialize, #cancelJob, #drainActive, #notifyDrained, #runStep, #admitWaiting)
-//
-// Bounds:
-// - 2 adapt callers (a1, a2)
-// - 2 jobs (j1, j2)
-// - 1 destroy call
+// Traces: src/core/schedulers/BatchScheduler.ts:650-710
+// Traces: src/core/schedulers/BatchScheduler.ts:768-803
+// Traces: src/core/schedulers/BatchScheduler.ts:922-940
+// Traces: src/core/schedulers/BatchScheduler.ts:1008-1043
+// Traces: src/core/schedulers/BatchScheduler.ts:1468-1518
+// Bounds: 2 adapt callers (a1, a2), 2 jobs (j1, j2), 1 destroy call
 
 interface BatchSchedulerFenceState {
 	a1: 'idle' | 'draining' | 'waitingSerialize' | 'switching' | 'done' | 'aborted'

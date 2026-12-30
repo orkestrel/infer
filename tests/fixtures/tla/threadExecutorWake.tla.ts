@@ -1,11 +1,6 @@
-// Model: ThreadExecutor #send/#settle and KERNEL_PROGRAM Dekker wakeSlot/sleepersSlot protocol
-// Traces:
-// - src/core/executors/ThreadExecutor.ts (ThreadExecutor.#dispatch, #runTail, #send, #settle)
-// - src/core/constants.ts (KERNEL_PROGRAM)
-//
-// Bounds:
-// - 2 workers (w0, w1) + 1 main thread
-// - 2 consecutive dispatches with workerCount in {1, 2}
+// Traces: src/core/executors/ThreadExecutor.ts:1117-1280
+// Traces: src/core/constants.ts:2659-2892
+// Bounds: 2 workers (w0, w1) + 1 main thread, 2 consecutive dispatches with workerCount in {1, 2}
 
 interface ThreadExecutorWakeState {
 	wake0: number
@@ -66,7 +61,11 @@ export function mainStartDispatch(count: 'one' | 'two'): void {
 export function mainBumpWake0(): void {
 	if (state.mainPhase !== 'writingWake0') return
 	state.wake0 += 1
-	state.mainPhase = state.activeTarget === 2 ? 'writingWake1' : 'checkingSleepers'
+	if (state.activeTarget === 1) {
+		state.mainPhase = 'checkingSleepers'
+		return
+	}
+	state.mainPhase = 'writingWake1'
 }
 
 export function mainBumpWake1(): void {

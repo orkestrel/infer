@@ -1,9 +1,5 @@
-// Model: InferProvider tokenizer swap invalidates cached masks, think-close markers, and line breaks
-// Traces:
-// - src/core/providers/InferProvider.ts (InferProvider.#invalidateTokenizer, #resolveThinkCloseOpen, #resolveMask, #resolveLineBreak)
-//
-// Bounds:
-// - 2 tokenizers (t0, t1)
+// Traces: src/core/providers/InferProvider.ts:1406-1614
+// Bounds: 2 tokenizers (t0, t1)
 
 interface InferProviderTokenizerState {
 	activeTokenizer: 't0' | 't1'

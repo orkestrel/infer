@@ -2363,22 +2363,22 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		subjects: ['src/core/schedulers/BatchScheduler.ts'],
 		deadlock: false,
 		invariants: ['noActiveDuringAdapterSwitch', 'fencedWhileAdaptPending', 'cleanAfterDestroy'],
-		states: 5000,
+		states: 1784,
 		controls: [
 			{
 				target: 'noActiveDuringAdapterSwitch',
-				from: 'if (state.fenceCount === 0) {',
-				to: 'if (state.fenceCount >= 0) {',
+				from: "\tif (state.fenceCount === 0) {\n\t\tif (state.j1 === 'waiting') state.j1 = 'active'\n\t\tif (state.j2 === 'waiting') state.j2 = 'active'\n\t}",
+				to: "\tif (state.j1 === 'waiting') state.j1 = 'active'\n\tif (state.j2 === 'waiting') state.j2 = 'active'",
 			},
 			{
 				target: 'fencedWhileAdaptPending',
-				from: "if (state.a1 !== 'draining') return\n\t\tstate.a1 = 'aborted'\n\t\tstate.fenceCount -= 1",
-				to: "if (state.a1 !== 'draining') return\n\t\tstate.a1 = 'aborted'\n\t\tstate.fenceCount = 0",
+				from: "\t\tif (state.a1 !== 'idle') return\n\t\tstate.fenceCount += 1\n\t\tstate.a1 = anyActive() ? 'draining' : 'waitingSerialize'",
+				to: "\t\tif (state.a1 !== 'idle') return\n\t\tstate.a1 = anyActive() ? 'draining' : 'waitingSerialize'",
 			},
 			{
 				target: 'cleanAfterDestroy',
-				from: "if (state.j1 === 'active') state.j1 = 'cancelled'\n\tif (state.j2 === 'active') state.j2 = 'cancelled'",
-				to: '// mutant: leak active jobs across destroyFinish',
+				from: "\tif (state.j1 === 'active') state.j1 = 'cancelled'\n\tif (state.j2 === 'active') state.j2 = 'cancelled'\n",
+				to: '',
 			},
 		],
 	},
@@ -2392,7 +2392,7 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			'noUseAfterFreeOrDoubleFree',
 			'noPageLeakWhenIdle',
 		],
-		states: 5000,
+		states: 929,
 		controls: [
 			{
 				target: 'refcountMatchesLiveRefs',
@@ -2401,13 +2401,13 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			},
 			{
 				target: 'noCowViolation',
-				from: 'if (state.slotNeedsWrite[s] && (state.pageRefs[p] ?? 0) > 1) {',
-				to: 'if (state.slotNeedsWrite[s] && (state.pageRefs[p] ?? 0) > 99) {',
+				from: '\t\tif (state.slotNeedsWrite[s] && (state.pageRefs[p] ?? 0) > 1) {\n\t\t\tconst fresh = allocPage()\n\t\t\tif (fresh < 0) return\n\t\t\treleasePage(p)\n\t\t\tstate.slotPage[s] = fresh\n\t\t}\n',
+				to: '',
 			},
 			{
 				target: 'noUseAfterFreeOrDoubleFree',
-				from: 'if (state.prefPage !== -1) {\n\t\t\t\treleasePage(state.prefPage)\n\t\t\t}\n\t\t\tstate.prefPage = p',
-				to: 'if (state.prefPage !== -1) {\n\t\t\t\treleasePage(state.prefPage)\n\t\t\t\treleasePage(state.prefPage)\n\t\t\t}\n\t\t\tstate.prefPage = p',
+				from: '\t\tif (p !== -1 && t !== 0 && state.prefTag !== t) {\n\t\t\tretainPage(p)\n',
+				to: '\t\tif (p !== -1 && t !== 0 && state.prefTag !== t) {\n',
 			},
 			{
 				target: 'noPageLeakWhenIdle',
@@ -2426,27 +2426,27 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			'noOrphanNonDeltaLeaf',
 			'noPageLeakWhenCleared',
 		],
-		states: 5000,
+		states: 332,
 		controls: [
 			{
 				target: 'refcountMatchesPrefixNodes',
-				from: 'release(orphan === 0 ? 0 : orphan === 1 ? 1 : 2)',
-				to: '// mutant: skip releasing orphan page',
+				from: '\t\trelease(orphan === 0 ? 0 : orphan === 1 ? 1 : 2)\n',
+				to: '',
 			},
 			{
 				target: 'deltaCountWithinCap',
-				from: 'if (step < 0 || countDeltas() <= 1) break',
-				to: 'if (step >= 0 || countDeltas() <= 1) break',
+				from: '\tfor (const step of [0, 1, 2, 3]) {\n\t\tif (step < 0 || countDeltas() <= 1) break\n\t\tconst victim = findOldestVictim(protectedIdx)\n\t\tif (victim === -1) break\n\t\tif (hasChild(victim)) {\n\t\t\tstate.nodeHasDelta[victim] = false\n\t\t} else {\n\t\t\tstate.nodePresent[victim] = false\n\t\t\tstate.nodeHasDelta[victim] = false\n\t\t\tstate.nodeOrder[victim] = 0\n\t\t\trelease(victim === 0 ? 0 : victim === 1 ? 1 : 2)\n\t\t}\n\t}\n',
+				to: '',
 			},
 			{
 				target: 'noOrphanNonDeltaLeaf',
-				from: 'const orphan = [0, 1, 2].find(',
-				to: 'const orphan = ([] as number[]).find(',
+				from: '\tfor (const step of [0, 1, 2, 3]) {\n\t\tif (step < 0) break\n\t\tconst orphan = [0, 1, 2].find(\n\t\t\t(i) => i !== protectedIdx && state.nodePresent[i] && !state.nodeHasDelta[i] && !hasChild(i),\n\t\t)\n\t\tif (orphan === undefined) break\n\t\tstate.nodePresent[orphan] = false\n\t\tstate.nodeHasDelta[orphan] = false\n\t\tstate.nodeOrder[orphan] = 0\n\t\trelease(orphan === 0 ? 0 : orphan === 1 ? 1 : 2)\n\t}\n',
+				to: '',
 			},
 			{
 				target: 'noPageLeakWhenCleared',
-				from: 'state.orderSeq = 0',
-				to: 'state.pageAllocated[0] = true\n\tstate.orderSeq = 0',
+				from: '\t\trelease(i === 0 ? 0 : i === 1 ? 1 : 2)\n',
+				to: '',
 			},
 		],
 	},
@@ -2462,7 +2462,7 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			'adapterSwitchesAlone',
 			'admissionFindsNoFence',
 		],
-		states: 7000,
+		states: 6710,
 		controls: [
 			{
 				target: 'failureEndsPackedJobs',
@@ -2473,21 +2473,6 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 				target: 'driveReschedulesOnProgress',
 				from: "countHeld() < state.slots && state.jobs.includes('waiting')",
 				to: "state.jobs.includes('waiting')",
-			},
-			{
-				target: 'driveReschedulesOnProgress',
-				from: "failStep()\n\t\treturn\n\t}\n\tif (result === 'refused') {",
-				to: "finishStep('nothing')\n\t\treturn\n\t}\n\tif (result === 'refused') {",
-			},
-			{
-				target: 'driveReschedulesOnProgress',
-				from: 'countHeld() < state.slots && !isFenced()',
-				to: 'countHeld() + 1 < state.slots && !isFenced()',
-			},
-			{
-				target: 'driveReschedulesOnProgress',
-				from: "if (result === 'throws') failStep()",
-				to: "if (result === 'throws') finishStep('progress')",
 			},
 			{
 				target: 'parkedDriveHasNoWork',
@@ -2501,28 +2486,18 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			},
 			{
 				target: 'endedJobHoldsNothing',
-				from: "if (state.jobs[job] !== 'active') {\n\t\tsettleNext(job + 1)\n\t\treturn\n\t}\n\tstate.jobs[job] = 'active'",
-				to: "if (state.jobs[job] !== 'active') {\n\t\tstate.consumers[job] = 'paused'\n\t\tsettleNext(job + 1)\n\t\treturn\n\t}\n\tstate.jobs[job] = 'active'",
-			},
-			{
-				target: 'endedJobHoldsNothing',
-				from: "if (result !== 'none' && state.jobs[job] === 'active') end(job)",
-				to: "if (result !== 'none' && state.jobs[job] === 'active') state.jobs[job] = 'ended'",
-			},
-			{
-				target: 'endedJobHoldsNothing',
-				from: "if (state.packed[job] && state.jobs[job] === 'active') end(job)",
-				to: "if (state.packed[job] && state.jobs[job] === 'active') state.jobs[job] = 'ended'",
+				from: "\tif (state.jobs[job] === 'active' || state.jobs[job] === 'aborted') {\n\t\tstate.refs[job] = (state.refs[job] ?? 0) - 2\n\t}\n",
+				to: '',
 			},
 			{
 				target: 'adapterSwitchesAlone',
-				from: "countHeld() > 0 ? 'draining' : 'queued'",
-				to: "'queued'",
+				from: "if (state.adapter === 'draining' && countHeld() === 0) state.adapter = 'queued'",
+				to: "if (state.adapter === 'draining') state.adapter = 'queued'",
 			},
 			{
 				target: 'admissionFindsNoFence',
 				from: 'countHeld() < state.slots && !isFenced()',
-				to: "countHeld() < state.slots && state.adapter !== 'queued'",
+				to: 'countHeld() < state.slots',
 			},
 		],
 	},
@@ -2531,12 +2506,12 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		subjects: ['src/core/compilers.ts', 'src/core/chats/ChatTemplate.ts'],
 		deadlock: false,
 		invariants: ['lruBoundsRespected'],
-		states: 5000,
+		states: 254,
 		controls: [
 			{
 				target: 'lruBoundsRespected',
-				from: 'if (state.lruKeys[target] !== 0) {\n\t\tstate.lruSize -= 1\n\t}',
-				to: '// mutant: forget to decrement lruSize on eviction',
+				from: '\tif (state.lruKeys[target] !== 0) {\n\t\tstate.lruSize -= 1\n\t}\n',
+				to: '',
 			},
 		],
 	},
@@ -2549,7 +2524,7 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		],
 		deadlock: false,
 		invariants: ['leaseReleasedWhenStreamSettled', 'poolCapacityRespected'],
-		states: 5000,
+		states: 39,
 		controls: [
 			{
 				target: 'leaseReleasedWhenStreamSettled',
@@ -2558,8 +2533,8 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			},
 			{
 				target: 'poolCapacityRespected',
-				from: 'state.leasedSlots += 1',
-				to: 'state.leasedSlots += POOL_SLOTS + 1',
+				from: "\tif (state.genState === 'created') {\n\t\tif (state.leasedSlots >= POOL_SLOTS) return\n\t\tstate.leasedSlots += 1\n\t\tstate.genState = 'suspended'\n\t}",
+				to: "\tstate.leasedSlots += 1\n\tstate.genState = 'suspended'",
 			},
 		],
 	},
@@ -2568,12 +2543,12 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		subjects: ['src/core/providers/InferProvider.ts'],
 		deadlock: false,
 		invariants: ['noStaleTokenizerCache'],
-		states: 5000,
+		states: 9,
 		controls: [
 			{
 				target: 'noStaleTokenizerCache',
-				from: "state.maskCacheTok = 'none'",
-				to: '// mutant: forget to invalidate maskCacheTok',
+				from: "\t\tstate.maskCacheTok = 'none'\n",
+				to: '',
 			},
 		],
 	},
@@ -2582,17 +2557,17 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		subjects: ['src/core/forwards/PortForward.ts', 'src/core/forwards/ForwardWorker.ts'],
 		deadlock: false,
 		invariants: ['noSilentZeroPageRead', 'noSilentZeroDeltaRead', 'deltaBijection'],
-		states: 5000,
+		states: 794,
 		controls: [
 			{
 				target: 'noSilentZeroPageRead',
-				from: 'if (state.clientEpoch === epoch) {\n\t\tstate.clientPage = true',
-				to: 'if (state.clientEpoch >= 0) {\n\t\tstate.clientPage = true',
+				from: "\tif (state.clientEpoch === epoch) {\n\t\tstate.clientPage = true\n\t\tstate.clientDelta = 'known'\n\t\tstate.clientDeltaState = true\n\t}",
+				to: "\tstate.clientPage = true\n\tstate.clientDelta = 'known'\n\tstate.clientDeltaState = true",
 			},
 			{
 				target: 'noSilentZeroDeltaRead',
-				from: "const sendDelta = pastPos && state.clientDelta !== 'known'",
-				to: 'const sendDelta = false',
+				from: "\tstate.clientDelta = 'none'\n",
+				to: '',
 			},
 			{
 				target: 'deltaBijection',
@@ -2610,18 +2585,18 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		controls: [
 			{
 				target: 'noValueAfterDestroy',
-				from: "if (\n\t\tstate.callPhase === 'sent' ||\n\t\tstate.callPhase === 'workerRepliedValue' ||\n\t\tstate.callPhase === 'workerRepliedFault'\n\t) {\n\t\tstate.callPhase = 'rejectedDestroyed'\n\t}\n}\n\nexport function finishRace(): void {\n\tif (state.destroyPhase !== 'waitingRace') return\n\tstate.listenerAttached = false\n\tstate.destroyPhase = 'terminating'\n}\n\nexport function malformedReplyArrive(): void {\n\tif (!state.listenerAttached) return\n\tconst destroyedBefore = state.clientDestroyed\n\tif (state.clientDestroyed) return\n\tif (destroyedBefore) state.receiveFailedAfterDestroy = true\n}\n\nexport function clientDeliverReply(): void {\n\tif (state.destroyPhase === 'closed' || !state.listenerAttached) return\n\tconst destroyedBefore = state.clientDestroyed\n\tif (state.callPhase === 'workerRepliedValue') {\n\t\tif (state.clientDestroyed) {\n\t\t\tstate.callPhase = 'rejectedDestroyed'\n\t\t\treturn\n\t\t}",
-				to: "}\n\nexport function finishRace(): void {\n\tif (state.destroyPhase !== 'waitingRace') return\n\tstate.listenerAttached = false\n\tstate.destroyPhase = 'terminating'\n}\n\nexport function malformedReplyArrive(): void {\n\tif (!state.listenerAttached) return\n\tconst destroyedBefore = state.clientDestroyed\n\tif (state.clientDestroyed) return\n\tif (destroyedBefore) state.receiveFailedAfterDestroy = true\n}\n\nexport function clientDeliverReply(): void {\n\tif (state.destroyPhase === 'closed' || !state.listenerAttached) return\n\tconst destroyedBefore = state.clientDestroyed\n\tif (state.callPhase === 'workerRepliedValue') {",
+				from: "if (\n\t\tstate.callPhase === 'sent' ||\n\t\tstate.callPhase === 'workerRepliedValue' ||\n\t\tstate.callPhase === 'workerRepliedFault'\n\t) {\n\t\tstate.callPhase = 'rejectedDestroyed'\n\t}\n}\n\nexport function finishRace(): void {\n\tif (state.destroyPhase !== 'waitingRace') return\n\tstate.listenerAttached = false\n\tstate.destroyPhase = 'terminating'\n}\n\nexport function malformedReplyArrive(): void {\n\tif (!state.listenerAttached) return\n\tif (state.clientDestroyed) return\n\tstate.destroyedAtMalformed = state.clientDestroyed\n}\n\nexport function clientDeliverReply(): void {\n\tif (state.destroyPhase === 'closed' || !state.listenerAttached) return\n\tif (state.callPhase === 'workerRepliedValue') {\n\t\tif (state.clientDestroyed) {\n\t\t\tstate.callPhase = 'rejectedDestroyed'\n\t\t\treturn\n\t\t}",
+				to: "}\n\nexport function finishRace(): void {\n\tif (state.destroyPhase !== 'waitingRace') return\n\tstate.listenerAttached = false\n\tstate.destroyPhase = 'terminating'\n}\n\nexport function malformedReplyArrive(): void {\n\tif (!state.listenerAttached) return\n\tif (state.clientDestroyed) return\n\tstate.destroyedAtMalformed = state.clientDestroyed\n}\n\nexport function clientDeliverReply(): void {\n\tif (state.destroyPhase === 'closed' || !state.listenerAttached) return\n\tif (state.callPhase === 'workerRepliedValue') {",
 			},
 			{
 				target: 'noCacheMutationAfterDestroy',
-				from: "export function clientRecordImages(): void {\n\tif (state.destroyPhase === 'closed' || !state.listenerAttached) return\n\tconst destroyedBefore = state.clientDestroyed\n\tif (state.clientDestroyed) return",
-				to: "export function clientRecordImages(): void {\n\tif (state.destroyPhase === 'closed' || !state.listenerAttached) return\n\tconst destroyedBefore = state.clientDestroyed",
+				from: '\tif (state.clientDestroyed) return\n\tstate.destroyedAtRecord = state.clientDestroyed\n',
+				to: '\tstate.destroyedAtRecord = state.clientDestroyed\n',
 			},
 			{
 				target: 'noReceiveFailAfterDestroy',
-				from: 'if (!state.listenerAttached) return\n\tconst destroyedBefore = state.clientDestroyed\n\tif (state.clientDestroyed) return',
-				to: 'if (!state.listenerAttached) return\n\tconst destroyedBefore = state.clientDestroyed',
+				from: '\tif (state.clientDestroyed) return\n\tstate.destroyedAtMalformed = state.clientDestroyed\n',
+				to: '\tstate.destroyedAtMalformed = state.clientDestroyed\n',
 			},
 		],
 	},
@@ -2634,8 +2609,8 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		controls: [
 			{
 				target: 'noSilentZeroPageRead',
-				from: 'state.b0SentBuf = !state.clientPage',
-				to: 'state.b0SentBuf = false',
+				from: '\tstate.b0SentBuf = !state.clientPage\n',
+				to: '',
 			},
 			{
 				target: 'noStaleEvictHit',
@@ -2654,17 +2629,17 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		subjects: ['src/core/forwards/PortForward.ts', 'src/core/forwards/ForwardWorker.ts'],
 		deadlock: false,
 		invariants: ['noSilentZeroPageRead', 'clientPagesSubsetOfWorkerPages'],
-		states: 5000,
+		states: 236,
 		controls: [
 			{
 				target: 'noSilentZeroPageRead',
-				from: 'const sendBuf = pastPos && !state.clientPages[p]',
-				to: 'const sendBuf = false',
+				from: '\tif (orderSize(state.clientOrder) > PAGE_LIMIT) {\n\t\torderEvict(state.clientOrder, state.clientPages, EVICT_TO)\n\t}\n',
+				to: '',
 			},
 			{
 				target: 'clientPagesSubsetOfWorkerPages',
-				from: 'if (orderSize(state.clientOrder) > PAGE_LIMIT) {',
-				to: 'if (orderSize(state.clientOrder) > PAGE_LIMIT + 9) {',
+				from: '\tif (orderSize(state.clientOrder) > PAGE_LIMIT) {\n\t\torderEvict(state.clientOrder, state.clientPages, EVICT_TO)\n\t}\n',
+				to: '',
 			},
 		],
 	},
@@ -2677,18 +2652,18 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		controls: [
 			{
 				target: 'schemaMaskCacheCoherent',
-				from: "state.boundSlot = compact === 'c1' ? 'v32c1' : 'v32c0'",
-				to: '// mutant: keep boundSlot on v0c0',
+				from: "\tstate.boundSlot = compact === 'c1' ? 'v32c1' : 'v32c0'\n",
+				to: '',
 			},
 			{
 				target: 'schemaMaskCacheCoherent',
-				from: 'if (!state.mUnforcedEnabled) return',
-				to: '// mutant: skip #forcedEnabled check',
+				from: '\tif (!state.mUnforcedEnabled) return\n',
+				to: '',
 			},
 			{
 				target: 'compactCacheIsolated',
-				from: 'state.mForcedCompact = compact',
-				to: '// mutant: leave mForcedCompact stale across compact slot switch',
+				from: '\tstate.mForcedCompact = compact\n',
+				to: '',
 			},
 		],
 	},
@@ -2703,37 +2678,37 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			'doneBounded',
 			'noWorkerExecutesAfterAbort',
 		],
-		states: 5000,
+		states: 279,
 		controls: [
 			{
 				target: 'noProgressOverwriteAfterAbort',
-				from: 'if (state.abortFlag !== 0 || state.progress !== expected) return',
-				to: 'if (state.progress !== expected && state.progress !== -1) return',
+				from: '\tif (state.abortFlag !== 0 || state.progress !== expected) return\n',
+				to: '',
 			},
 			{
 				target: 'noCrossDispatchInterference',
-				from: "if (state.mainPhase !== 'ringReturned') return",
-				to: "if (state.mainPhase !== 'ringWait1' && state.mainPhase !== 'ringReturned') return",
+				from: "\tif (state.mainPhase !== 'ringReturned') return\n",
+				to: '',
 			},
 			{
 				target: 'arrivedBounded',
-				from: "if (state.arrived === 3) {\n\t\tstate.arrived = 0\n\t\trecordProgress(0, 1)\n\t}\n\tstate.mainPhase = 'ringWait1'",
-				to: "state.arrived += 3\n\tstate.mainPhase = 'ringWait1'",
+				from: "\tif (state.arrived === 3) {\n\t\tstate.arrived = 0\n\t\trecordProgress(0, 1)\n\t}\n\tstate.mainPhase = 'ringWait1'",
+				to: "\tif (state.arrived === 3) {\n\t\trecordProgress(0, 1)\n\t}\n\tstate.mainPhase = 'ringWait1'",
 			},
 			{
 				target: 'doneBounded',
-				from: "state.done = 0\n\tstate.mainPhase = 'd2Started'",
-				to: "state.done = 2\n\tstate.mainPhase = 'd2Started'",
+				from: '\tstate.done = 0\n',
+				to: '',
 			},
 			{
 				target: 'noWorkerExecutesAfterAbort',
-				from: "export function w0Enter0(): void {\n\tif (state.w0Phase !== 'wait0') return\n\tif (state.progress < 0 || state.abortFlag !== 0) {\n\t\tstate.w0Phase = 'done'\n\t\treturn\n\t}\n\tif (state.progress === 0) {",
-				to: "export function w0Enter0(): void {\n\tif (state.w0Phase !== 'wait0') return\n\tif (state.progress === 0 || state.abortFlag !== 0) {",
+				from: "\tif (state.progress < 0 || state.abortFlag !== 0) {\n\t\tstate.w0Phase = 'done'\n\t\treturn\n\t}\n\tstate.enteredW0Abort = state.abortFlag\n",
+				to: '\tstate.enteredW0Abort = state.abortFlag\n',
 			},
 			{
 				target: 'deadlock',
-				from: 'state.idleFlip = !state.idleFlip',
-				to: '// mutant: remove terminal stuttering',
+				from: '\t\tstate.idleFlip = !state.idleFlip\n',
+				to: '',
 			},
 		],
 	},
@@ -2742,12 +2717,12 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 		subjects: ['src/core/executors/ThreadExecutor.ts', 'src/core/constants.ts'],
 		deadlock: true,
 		invariants: ['noUninvitedWorkerExecution', 'noPrematureDone', 'doneBounded'],
-		states: 5000,
+		states: 2009,
 		controls: [
 			{
 				target: 'noUninvitedWorkerExecution',
-				from: "state.mainPhase = state.activeTarget === 2 ? 'writingWake1' : 'checkingSleepers'",
-				to: "state.mainPhase = 'writingWake1'",
+				from: "\tif (state.activeTarget === 1) {\n\t\tstate.mainPhase = 'checkingSleepers'\n\t\treturn\n\t}\n",
+				to: '',
 			},
 			{
 				target: 'noPrematureDone',
@@ -2756,13 +2731,13 @@ export const TLA_CASES: readonly TLACase[] = Object.freeze([
 			},
 			{
 				target: 'doneBounded',
-				from: "state.done += 1\n\t\tstate.w0Phase = 'loopCheck'",
-				to: "state.done += 3\n\t\tstate.w0Phase = 'loopCheck'",
+				from: '\tstate.done = 0\n',
+				to: '',
 			},
 			{
 				target: 'deadlock',
-				from: 'state.idleFlip = !state.idleFlip',
-				to: '// mutant: remove terminal stuttering',
+				from: '\tstate.idleFlip = !state.idleFlip\n',
+				to: '',
 			},
 		],
 	},

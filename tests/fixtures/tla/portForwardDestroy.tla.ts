@@ -15,9 +15,9 @@ interface PortForwardDestroyState {
 	destroyPhase: 'idle' | 'waitingRace' | 'terminating' | 'closed'
 	clientDestroyed: boolean
 	listenerAttached: boolean
-	valueAfterDestroy: boolean
-	cacheMutatedAfterDestroy: boolean
-	receiveFailedAfterDestroy: boolean
+	destroyedAtValue: boolean
+	destroyedAtRecord: boolean
+	destroyedAtMalformed: boolean
 }
 
 const state: PortForwardDestroyState = {
@@ -25,9 +25,9 @@ const state: PortForwardDestroyState = {
 	destroyPhase: 'idle',
 	clientDestroyed: false,
 	listenerAttached: true,
-	valueAfterDestroy: false,
-	cacheMutatedAfterDestroy: false,
-	receiveFailedAfterDestroy: false,
+	destroyedAtValue: false,
+	destroyedAtRecord: false,
+	destroyedAtMalformed: false,
 }
 
 export function sendBatch(): void {
@@ -61,22 +61,18 @@ export function finishRace(): void {
 
 export function malformedReplyArrive(): void {
 	if (!state.listenerAttached) return
-	const destroyedBefore = state.clientDestroyed
 	if (state.clientDestroyed) return
-	if (destroyedBefore) state.receiveFailedAfterDestroy = true
+	state.destroyedAtMalformed = state.clientDestroyed
 }
 
 export function clientDeliverReply(): void {
 	if (state.destroyPhase === 'closed' || !state.listenerAttached) return
-	const destroyedBefore = state.clientDestroyed
 	if (state.callPhase === 'workerRepliedValue') {
 		if (state.clientDestroyed) {
 			state.callPhase = 'rejectedDestroyed'
 			return
 		}
-		if (destroyedBefore) {
-			state.valueAfterDestroy = true
-		}
+		state.destroyedAtValue = state.clientDestroyed
 		state.callPhase = 'settledValue'
 	} else if (state.callPhase === 'workerRepliedFault') {
 		state.callPhase = 'settledFault'
@@ -85,11 +81,8 @@ export function clientDeliverReply(): void {
 
 export function clientRecordImages(): void {
 	if (state.destroyPhase === 'closed' || !state.listenerAttached) return
-	const destroyedBefore = state.clientDestroyed
 	if (state.clientDestroyed) return
-	if (destroyedBefore) {
-		state.cacheMutatedAfterDestroy = true
-	}
+	state.destroyedAtRecord = state.clientDestroyed
 }
 
 export function finishDestroy(): void {
@@ -98,13 +91,13 @@ export function finishDestroy(): void {
 }
 
 export function noValueAfterDestroy(): boolean {
-	return !state.valueAfterDestroy
+	return !state.destroyedAtValue
 }
 
 export function noCacheMutationAfterDestroy(): boolean {
-	return !state.cacheMutatedAfterDestroy
+	return !state.destroyedAtRecord
 }
 
 export function noReceiveFailAfterDestroy(): boolean {
-	return !state.receiveFailedAfterDestroy
+	return !state.destroyedAtMalformed
 }

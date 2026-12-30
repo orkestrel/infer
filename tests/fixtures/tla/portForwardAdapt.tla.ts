@@ -1,10 +1,9 @@
-// Model: PortForward <-> ForwardWorker FIFO batch vs adapt/section reset race
-// Traces:
-// - src/core/forwards/PortForward.ts (PortForward.batch, adapt, section, #clear)
-// - src/core/forwards/ForwardWorker.ts (ForwardWorker.#adapt, #dispatch)
-//
-// Bounds:
-// - 2 batch calls (b0, b1), 1 adapt call, FIFO MessagePort ordering
+// Traces: src/core/forwards/PortForward.ts:519-603
+// Traces: src/core/forwards/PortForward.ts:605-663
+// Traces: src/core/forwards/PortForward.ts:667-750
+// Traces: src/core/forwards/PortForward.ts:1023-1036
+// Traces: src/core/forwards/ForwardWorker.ts:734-790
+// Bounds: 2 batch calls (b0, b1), 1 adapt call, FIFO MessagePort ordering
 
 interface PortForwardAdaptState {
 	clientPage: boolean

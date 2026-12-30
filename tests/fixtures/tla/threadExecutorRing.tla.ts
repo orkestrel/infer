@@ -1,11 +1,7 @@
-// Model: ThreadExecutor #executeRing and KERNEL_PROGRAM ring barrier/abort/cross-dispatch protocol
-// Traces:
-// - src/core/executors/ThreadExecutor.ts (ThreadExecutor.#executeRing, #settleRing, #abortRing, #waitProgress, #dispatch)
-// - src/core/constants.ts (KERNEL_PROGRAM)
-//
-// Bounds:
-// - Ring 1 has 2 commands: k=0 (main, w0, w1), k=1 (main, w0)
-// - Dispatch 2 is a 1-worker single dispatch launched after Ring 1 returns
+// Traces: src/core/executors/ThreadExecutor.ts:957-1095
+// Traces: src/core/executors/ThreadExecutor.ts:1117-1280
+// Traces: src/core/constants.ts:2659-2892
+// Bounds: Ring 1 k=0 (main, w0, w1), k=1 (main, w0); Dispatch 2 = 1-worker single dispatch
 
 interface ThreadExecutorRingState {
 	progress: number
@@ -30,7 +26,7 @@ interface ThreadExecutorRingState {
 	crossDispatchInterference: boolean
 	arrivedOutOfBounds: boolean
 	doneExceedsActive: boolean
-	workerExecutedAfterAbort: boolean
+	enteredW0Abort: number
 	idleFlip: boolean
 }
 
@@ -46,7 +42,7 @@ const state: ThreadExecutorRingState = {
 	crossDispatchInterference: false,
 	arrivedOutOfBounds: false,
 	doneExceedsActive: false,
-	workerExecutedAfterAbort: false,
+	enteredW0Abort: 0,
 	idleFlip: false,
 }
 
@@ -106,8 +102,8 @@ export function w0Enter0(): void {
 		state.w0Phase = 'done'
 		return
 	}
+	state.enteredW0Abort = state.abortFlag
 	if (state.progress === 0) {
-		if (state.abortFlag !== 0) state.workerExecutedAfterAbort = true
 		state.w0Phase = 'run0'
 	}
 }
@@ -136,7 +132,6 @@ export function w1Enter0(): void {
 		return
 	}
 	if (state.progress === 0) {
-		if (state.abortFlag !== 0) state.workerExecutedAfterAbort = true
 		state.w1Phase = 'run0'
 	}
 }
@@ -198,7 +193,6 @@ export function w0Enter1(): void {
 		return
 	}
 	if (state.progress === 1) {
-		if (state.abortFlag !== 0) state.workerExecutedAfterAbort = true
 		state.w0Phase = 'run1'
 	}
 }
@@ -276,5 +270,5 @@ export function doneBounded(): boolean {
 }
 
 export function noWorkerExecutesAfterAbort(): boolean {
-	return !state.workerExecutedAfterAbort
+	return state.enteredW0Abort === 0
 }

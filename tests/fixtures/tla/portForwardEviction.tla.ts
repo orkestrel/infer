@@ -1,11 +1,6 @@
-// Model: PortForward <-> ForwardWorker page cache LRU eviction desync
-// Traces:
-// - src/core/forwards/PortForward.ts (PortForward.batch)
-// - src/core/forwards/ForwardWorker.ts (ForwardWorker.#batch)
-//
-// Bounds:
-// - Scaled from 1024 -> 512 to PAGE_LIMIT = 2 -> EVICT_TO = 1
-// - 3 pages (p0, p1, p2), up to 4 sequential batches
+// Traces: src/core/forwards/PortForward.ts:667-750
+// Traces: src/core/forwards/ForwardWorker.ts:792-860
+// Bounds: PAGE_LIMIT = 2 -> EVICT_TO = 1, 3 pages (p0, p1, p2), MAX_BATCHES = 4
 
 const PAGE_LIMIT = 2
 const EVICT_TO = 1
