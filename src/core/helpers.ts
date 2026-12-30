@@ -50759,13 +50759,17 @@ export function renderMaskFrameKey(frame: MaskFrame): string {
 		case 'number':
 			return `n${frame.node}:${frame.text}`
 		case 'array':
-			return `a${frame.node}:${frame.stage}:${frame.count}:${frame.spaces}`
+			return frame.seen === undefined
+				? `a${frame.node}:${frame.stage}:${frame.count}:${frame.spaces}`
+				: `a${frame.node}:${frame.stage}:${frame.count}:${frame.spaces}:${JSON.stringify(frame.seen)}`
 		case 'object':
 			return `o${frame.node}:${frame.stage}:${frame.active ?? ''}:${frame.spaces}:${frame.count ?? ''}:${frame.seen.join('\u0000')}`
 		case 'key':
 			return `k${frame.node}:${frame.offset}:${frame.choices.join(',')}`
 		case 'openKey':
 			return `ok${frame.node}:${frame.escape}:${frame.owed}:${frame.low}:${frame.high}:${frame.raw}`
+		case 'unique':
+			return `uq${frame.node}:${frame.min}:${frame.max}:${frame.escape}:${frame.owed}:${frame.low}:${frame.high}:${frame.raw}`
 	}
 }
 

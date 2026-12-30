@@ -2431,4 +2431,76 @@ describe('SchemaMask vocabulary index WeakMap cache and multi-mask isolation', (
 		dupMask.mask(dupState, dupLogits)
 		expect(dupLogits[0x62]).toBe(Number.NEGATIVE_INFINITY)
 	})
+
+	it('enforces decoded-value uniqueness and blocks dead-end duplicates at maxLength on uniqueItems string arrays', () => {
+		const { tokenizer, vocabulary } = createSchemaTestTokenizer()
+		const mask = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'array',
+				items: { type: 'string', maxLength: 4 },
+				maxItems: 3,
+				uniqueItems: true,
+			}),
+			tokenizer,
+			vocabulary,
+			compact: true,
+		})
+		const distinctState = Array.from(UTF8_ENCODER.encode('["3100","3101"]')).reduce(
+			(s, b) => mask.advance(s, b),
+			mask.clear(),
+		)
+		expect(mask.accepts(distinctState)).toBe(true)
+
+		// Direct duplicate refused before closing quote.
+		expect(
+			captureError(() =>
+				Array.from(UTF8_ENCODER.encode('["3100","3100"]')).reduce(
+					(s, b) => mask.advance(s, b),
+					mask.clear(),
+				),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+
+		// Decoded-value equality: Unicode escape duplicate "\u0061b" collides with "ab".
+		expect(
+			captureError(() =>
+				Array.from(UTF8_ENCODER.encode('["ab","\\u0061b"]')).reduce(
+					(s, b) => mask.advance(s, b),
+					mask.clear(),
+				),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+
+		// Dead-state negative control: after ["abcd","abc, 'd' is masked while 'e' and '"' remain open.
+		const prefixState = Array.from(UTF8_ENCODER.encode('["abcd","abc')).reduce(
+			(s, b) => mask.advance(s, b),
+			mask.clear(),
+		)
+		const prefixLogits = new Float32Array(vocabulary)
+		mask.mask(prefixState, prefixLogits)
+		expect(prefixLogits[0x64]).toBe(Number.NEGATIVE_INFINITY)
+		expect(prefixLogits[0x65]).toBe(0)
+		expect(prefixLogits[0x22]).toBe(0)
+
+		// maxLength: 0 admits [""] and blocks comma after the sole empty string.
+		const zeroMask = createSchemaMask({
+			grammar: compileSchemaGrammar({
+				type: 'array',
+				items: { type: 'string', maxLength: 0 },
+				maxItems: 2,
+				uniqueItems: true,
+			}),
+			tokenizer,
+			vocabulary,
+			compact: true,
+		})
+		const afterEmpty = Array.from(UTF8_ENCODER.encode('[""')).reduce(
+			(s, b) => zeroMask.advance(s, b),
+			zeroMask.clear(),
+		)
+		const zeroLogits = new Float32Array(vocabulary)
+		zeroMask.mask(afterEmpty, zeroLogits)
+		expect(zeroLogits[0x2c]).toBe(Number.NEGATIVE_INFINITY)
+		expect(zeroLogits[0x5d]).toBe(0)
+	})
 })

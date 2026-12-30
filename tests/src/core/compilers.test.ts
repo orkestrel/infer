@@ -1439,7 +1439,6 @@ describe('compileSchemaGrammar', () => {
 			'else',
 			'dependentRequired',
 			'minProperties',
-			'uniqueItems',
 			'contains',
 			'unevaluatedProperties',
 		] as const
@@ -1522,6 +1521,90 @@ describe('compileSchemaGrammar', () => {
 					prefixItems: [{ type: 'string' }],
 					items: false,
 					minItems: 2,
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+	})
+
+	it('compiles bounded string-array uniqueItems and refuses unbounded, non-string, or prefixItems forms', () => {
+		const grammar = compileSchemaGrammar({
+			type: 'array',
+			items: { type: 'string', maxLength: 16 },
+			maxItems: 12,
+			uniqueItems: true,
+		})
+		expect(grammar.nodes[grammar.root]).toMatchObject({
+			form: 'array',
+			min: 0,
+			max: 12,
+			unique: true,
+		})
+		expect(
+			captureError(() =>
+				compileSchemaGrammar({
+					type: 'array',
+					items: { type: 'string' },
+					maxItems: 4,
+					uniqueItems: true,
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+		expect(
+			captureError(() =>
+				compileSchemaGrammar({
+					type: 'array',
+					items: { type: 'string', maxLength: 4 },
+					uniqueItems: true,
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+		expect(
+			captureError(() =>
+				compileSchemaGrammar({
+					type: 'array',
+					items: { type: 'number' },
+					maxItems: 4,
+					uniqueItems: true,
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+		expect(
+			captureError(() =>
+				compileSchemaGrammar({
+					type: 'array',
+					items: { type: 'string', maxLength: 4 },
+					prefixItems: [{ type: 'string', maxLength: 4 }],
+					maxItems: 4,
+					uniqueItems: true,
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+		expect(
+			captureError(() =>
+				compileSchemaGrammar({
+					type: 'array',
+					items: { type: 'string', maxLength: 0 },
+					minItems: 2,
+					maxItems: 2,
+					uniqueItems: true,
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT', context: { unsatisfiable: true } })
+		expect(
+			captureError(() =>
+				compileSchemaGrammar({
+					type: 'object',
+					uniqueItems: true,
+				}),
+			),
+		).toMatchObject({ code: 'ARGUMENT' })
+		expect(
+			captureError(() =>
+				compileSchemaGrammar({
+					type: 'array',
+					items: { type: 'string', maxLength: 4 },
+					maxItems: 2,
+					uniqueItems: 'yes',
 				}),
 			),
 		).toMatchObject({ code: 'ARGUMENT' })

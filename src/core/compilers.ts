@@ -61,7 +61,9 @@ export function compileKernel(strict: boolean, shared: boolean): WebAssembly.Mod
  * `const`, `enum`, `anyOf`, `oneOf`, and unconstrained `{}` schemas. Contradictory bounds, empty
  * `enum`/`anyOf`/`oneOf`/`prefixItems`, unsupported constraint keywords (`pattern`, `format`,
  * `multipleOf`, `allOf`, `$ref`, `if`, `then`, `else`, `dependentRequired`, `minProperties`,
- * `uniqueItems`, `contains`, `unevaluatedProperties`), non-`maxLength` `propertyNames` keywords,
+ * `contains`, `unevaluatedProperties`), `uniqueItems` outside bounded string arrays with finite
+ * `maxItems` and item `maxLength` (or paired with `prefixItems`), non-`maxLength` `propertyNames`
+ * keywords,
  * unsatisfiable `not: {}`, `maxProperties` below `required.length`, required keys longer than
  * `propertyNames.maxLength`, or `required` keys absent from `properties` under
  * `additionalProperties: false` throw `InferError` with code `'ARGUMENT'`.
@@ -144,7 +146,6 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 		'else',
 		'dependentRequired',
 		'minProperties',
-		'uniqueItems',
 		'contains',
 		'unevaluatedProperties',
 	] as const
@@ -217,6 +218,13 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 		throw new InferError('A schema grammar requires `maxItems` to be a non-negative integer.', {
 			code: 'ARGUMENT',
 			context: { maxItems: maxItemsRaw },
+		})
+	}
+	const uniqueItemsRaw = candidate['uniqueItems']
+	if (uniqueItemsRaw !== undefined && !isBoolean(uniqueItemsRaw)) {
+		throw new InferError('A schema grammar requires `uniqueItems` to be a boolean.', {
+			code: 'ARGUMENT',
+			context: { uniqueItems: uniqueItemsRaw },
 		})
 	}
 	if (minItemsRaw !== undefined && maxItemsRaw !== undefined && minItemsRaw > maxItemsRaw) {
@@ -740,6 +748,33 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 						? compiledItem.value.root + itemOffset
 						: nodes.push(Object.freeze({ form: 'any' })) - 1
 				const root = nodes.length
+				const elementNode = nodes[elementRoot]
+				if (uniqueItemsRaw === true) {
+					if (prefixRoots.length > 0) {
+						throw new InferError(
+							'A schema grammar refuses `uniqueItems: true` paired with `prefixItems`.',
+							{ code: 'ARGUMENT' },
+						)
+					}
+					if (arrayBounds.max === undefined) {
+						throw new InferError(
+							'A schema grammar requires finite `maxItems` for `uniqueItems: true`.',
+							{ code: 'ARGUMENT' },
+						)
+					}
+					if (elementNode?.form !== 'string' || elementNode.max === undefined) {
+						throw new InferError(
+							'A schema grammar supports `uniqueItems: true` only for string items with finite `maxLength`.',
+							{ code: 'ARGUMENT' },
+						)
+					}
+					if (elementNode.max === 0 && min > 1) {
+						throw new InferError(
+							'The schema is unsatisfiable because `uniqueItems: true` with `maxLength: 0` admits at most one string.',
+							{ code: 'ARGUMENT', context: { unsatisfiable: true, minItems: min } },
+						)
+					}
+				}
 				nodes.push(
 					Object.freeze({
 						form: 'array',
@@ -747,10 +782,17 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 						min,
 						...(arrayBounds.max === undefined ? {} : { max: arrayBounds.max }),
 						...(prefixRoots.length === 0 ? {} : { prefix: Object.freeze(prefixRoots) }),
+						...(uniqueItemsRaw === true ? { unique: true } : {}),
 					}),
 				)
 				compiled.grammar = Object.freeze({ root, nodes: Object.freeze(nodes) })
 			} else {
+				if (uniqueItemsRaw === true) {
+					throw new InferError(
+						'A schema grammar supports `uniqueItems: true` only on bounded string arrays.',
+						{ code: 'ARGUMENT' },
+					)
+				}
 				// Object schema
 				const propertiesRaw = candidate['properties']
 				if (propertiesRaw !== undefined && !isRecord(propertiesRaw)) {

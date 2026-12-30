@@ -1575,6 +1575,7 @@ export function isSchemaGrammar(value: unknown): value is SchemaGrammar {
 			(node) =>
 				isNonEmptyString(node['form']) &&
 				(node['refused'] === undefined || arrayOf(isString)(node['refused'])) &&
+				(node['unique'] === undefined || isBoolean(node['unique'])) &&
 				(node['prefix'] === undefined ||
 					(arrayOf(andOf(isNonNegativeInteger, isSafeInteger))(node['prefix']) &&
 						node['prefix'].every((index) => index < value.nodes.length))),

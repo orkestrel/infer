@@ -613,12 +613,14 @@ export class SchemaMask implements SchemaMaskInterface {
 			return (
 				top !== undefined &&
 				((top.phase === 'string' && top.escape === 0 && top.owed === 0) ||
-					(top.phase === 'openKey' && top.escape === 0 && top.owed === 0))
+					(top.phase === 'openKey' && top.escape === 0 && top.owed === 0) ||
+					(top.phase === 'unique' && top.escape === 0 && top.owed === 0))
 			)
 		})
 		const stringIndex = needsStringIndex ? this.#resolveStringIndex() : undefined
 		const stringThreads: MaskThread[] = []
 		const openKeyThreads: MaskThread[] = []
+		const uniqueThreads: MaskThread[] = []
 		const generalThreads: MaskThread[] = []
 		for (const thread of state.threads) {
 			const top = thread.frames[thread.frames.length - 1]
@@ -638,6 +640,14 @@ export class SchemaMask implements SchemaMaskInterface {
 				top.owed === 0
 			) {
 				openKeyThreads.push(thread)
+			} else if (
+				top !== undefined &&
+				stringIndex !== undefined &&
+				top.phase === 'unique' &&
+				top.escape === 0 &&
+				top.owed === 0
+			) {
+				uniqueThreads.push(thread)
 			} else {
 				generalThreads.push(thread)
 			}
@@ -675,6 +685,32 @@ export class SchemaMask implements SchemaMaskInterface {
 					} else if (left > 0) {
 						this.#orWords(words, this.#resolveBoundedInteriorBits(stringIndex, left))
 					}
+				}
+				this.#scanLcpPieces(
+					words,
+					[thread],
+					stringIndex.closingPieces,
+					stringIndex.closingPieceLcp,
+					stringIndex.closingPieceByteEnd,
+				)
+			}
+			for (const thread of uniqueThreads) {
+				const top = thread.frames[thread.frames.length - 1]
+				const parent = thread.frames[thread.frames.length - 2]
+				if (top === undefined || top.phase !== 'unique' || parent?.phase !== 'array') {
+					continue
+				}
+				const seen = parent.seen ?? []
+				const left = top.max - SchemaMask.#measureOpenKeyUnits(top.raw)
+				if (left < 0) continue
+				if (this.#hasBlockedUniquePrefix(seen, top.raw, top.max)) {
+					this.#scanLcpPieces(words, [thread], this.#sortedPieces, this.#lcp, this.#byteEnd)
+					continue
+				}
+				if (left >= stringIndex.maxStringUnits) {
+					this.#orWords(words, stringIndex.interiorBits)
+				} else if (left > 0) {
+					this.#orWords(words, this.#resolveBoundedInteriorBits(stringIndex, left))
 				}
 				this.#scanLcpPieces(
 					words,
@@ -1232,6 +1268,8 @@ export class SchemaMask implements SchemaMaskInterface {
 				return this.#stepKey(rest, top.node, top.offset, top.choices, byte)
 			case 'openKey':
 				return this.#stepOpenKey(rest, top, byte)
+			case 'unique':
+				return this.#stepUnique(rest, top, byte)
 		}
 	}
 
@@ -1288,7 +1326,19 @@ export class SchemaMask implements SchemaMaskInterface {
 				return this.#stepNumber(rest, nodeIndex, '', byte)
 			case 'array':
 				return byte === 0x5b
-					? [[...rest, { phase: 'array', node: nodeIndex, stage: 'open', count: 0, spaces: 0 }]]
+					? [
+							[
+								...rest,
+								{
+									phase: 'array',
+									node: nodeIndex,
+									stage: 'open',
+									count: 0,
+									spaces: 0,
+									...(node.unique === true ? { seen: [] } : {}),
+								},
+							],
+						]
 					: []
 			case 'object':
 				return byte === 0x7b
@@ -1479,6 +1529,8 @@ export class SchemaMask implements SchemaMaskInterface {
 		const prefix = rawNode !== undefined && rawNode.form === 'array' ? rawNode.prefix : undefined
 		const min = rawNode !== undefined && rawNode.form === 'array' ? rawNode.min : 0
 		const max = rawNode !== undefined && rawNode.form === 'array' ? rawNode.max : undefined
+		const unique = rawNode !== undefined && rawNode.form === 'array' && rawNode.unique === true
+		const elemNode = item === -1 ? undefined : this.#grammar.nodes[item]
 		const slotItem =
 			prefix !== undefined && frame.count < prefix.length ? (prefix[frame.count] ?? -1) : item
 		const countCap = prefix === undefined ? min : Math.max(min, prefix.length)
@@ -1498,6 +1550,27 @@ export class SchemaMask implements SchemaMaskInterface {
 					stage: 'after',
 					count: nextCount,
 					spaces: 0,
+					...(frame.seen === undefined ? {} : { seen: frame.seen }),
+				}
+				if (unique && elemNode?.form === 'string' && elemNode.max !== undefined) {
+					if (byte === 0x22) {
+						results.push([
+							...rest,
+							parent,
+							{
+								phase: 'unique',
+								node: frame.node,
+								min: elemNode.min,
+								max: elemNode.max,
+								escape: 0,
+								owed: 0,
+								low: 0,
+								high: 0,
+								raw: '',
+							},
+						])
+					}
+					return results
 				}
 				for (const frames of this.#stepValue(
 					[...rest, parent],
@@ -1513,6 +1586,14 @@ export class SchemaMask implements SchemaMaskInterface {
 		if (frame.stage === 'after') {
 			if (byte === 0x5d && frame.count >= min) return [rest]
 			if (byte === 0x2c && (max === undefined || frame.count < max)) {
+				if (
+					unique &&
+					elemNode?.form === 'string' &&
+					elemNode.max === 0 &&
+					frame.seen?.includes('') === true
+				) {
+					return []
+				}
 				return [[...rest, { ...frame, stage: 'comma', spaces: 0 }]]
 			}
 			return []
@@ -1524,6 +1605,27 @@ export class SchemaMask implements SchemaMaskInterface {
 			stage: 'after',
 			count: nextCount,
 			spaces: 0,
+			...(frame.seen === undefined ? {} : { seen: frame.seen }),
+		}
+		if (unique && elemNode?.form === 'string' && elemNode.max !== undefined) {
+			if (byte !== 0x22) return []
+			return [
+				[
+					...rest,
+					parent,
+					{
+						phase: 'unique',
+						node: frame.node,
+						min: elemNode.min,
+						max: elemNode.max,
+						escape: 0,
+						owed: 0,
+						low: 0,
+						high: 0,
+						raw: '',
+					},
+				],
+			]
 		}
 		return this.#stepValue([...rest, parent], slotItem, SCHEMA_SPACE_LIMIT, byte)
 	}
@@ -1895,6 +1997,123 @@ export class SchemaMask implements SchemaMaskInterface {
 			if (Array.from(name).length === namesMax && name.startsWith(decoded)) return true
 		}
 		return false
+	}
+
+	// Steps a unique bounded string array element, enforcing decoded-value uniqueness before closing quote.
+	#stepUnique(
+		rest: readonly MaskFrame[],
+		frame: Extract<MaskFrame, { readonly phase: 'unique' }>,
+		byte: number,
+	): ReadonlyArray<readonly MaskFrame[]> {
+		if (frame.owed > 0) {
+			if (byte < frame.low || byte > frame.high) return []
+			const nextOwed = frame.owed - 1
+			const nextRaw = `${frame.raw}${String.fromCharCode(byte)}`
+			if (nextOwed === 0 && this.#isBlockedFullUnique(rest, frame.max, nextRaw)) return []
+			return [
+				[
+					...rest,
+					{
+						...frame,
+						owed: nextOwed,
+						low: 0x80,
+						high: 0xbf,
+						raw: nextRaw,
+					},
+				],
+			]
+		}
+		if (frame.escape === 1) {
+			if (byte === 0x75) {
+				return [[...rest, { ...frame, escape: 2, raw: `${frame.raw}u` }]]
+			}
+			if (
+				byte === 0x22 ||
+				byte === 0x5c ||
+				byte === 0x2f ||
+				byte === 0x62 ||
+				byte === 0x66 ||
+				byte === 0x6e ||
+				byte === 0x72 ||
+				byte === 0x74
+			) {
+				const nextRaw = `${frame.raw}${String.fromCharCode(byte)}`
+				if (this.#isBlockedFullUnique(rest, frame.max, nextRaw)) return []
+				return [[...rest, { ...frame, escape: 0, raw: nextRaw }]]
+			}
+			return []
+		}
+		if (frame.escape >= 2) {
+			if (!matchesHexDigit(byte)) return []
+			const nextEscape =
+				frame.escape === 2 ? 3 : frame.escape === 3 ? 4 : frame.escape === 4 ? 5 : 0
+			const nextRaw = `${frame.raw}${String.fromCharCode(byte)}`
+			if (nextEscape === 0 && this.#isBlockedFullUnique(rest, frame.max, nextRaw)) return []
+			return [[...rest, { ...frame, escape: nextEscape, raw: nextRaw }]]
+		}
+		if (byte === 0x22) {
+			const parent = rest[rest.length - 1]
+			if (parent === undefined || parent.phase !== 'array') return []
+			const ancestors = rest.slice(0, -1)
+			const decoded = SchemaMask.#decoder.decode(
+				Uint8Array.from(frame.raw, (char) => char.charCodeAt(0)),
+			)
+			const parsed = parseJSON(`"${decoded}"`)
+			if (typeof parsed !== 'string') return []
+			const units = Array.from(parsed).length
+			if (units < frame.min || units > frame.max) return []
+			const prior = parent.seen ?? []
+			if (prior.includes(parsed)) return []
+			const seen = Array.from(new Set([...prior, parsed])).toSorted()
+			return [[...ancestors, { ...parent, stage: 'after', seen, spaces: 0 }]]
+		}
+		if (byte === 0x5c) {
+			if (SchemaMask.#measureOpenKeyUnits(frame.raw) + 1 > frame.max) return []
+			return [[...rest, { ...frame, escape: 1, raw: `${frame.raw}\\` }]]
+		}
+		if (byte >= 0x20 && byte <= 0x7f) {
+			if (SchemaMask.#measureOpenKeyUnits(frame.raw) + 1 > frame.max) return []
+			const nextRaw = `${frame.raw}${String.fromCharCode(byte)}`
+			if (this.#isBlockedFullUnique(rest, frame.max, nextRaw)) return []
+			return [[...rest, { ...frame, raw: nextRaw }]]
+		}
+		const utf8 = parseUTF8Lead(byte)
+		if (utf8 === undefined) return []
+		if (SchemaMask.#measureOpenKeyUnits(frame.raw) + 1 > frame.max) return []
+		return [
+			[
+				...rest,
+				{
+					...frame,
+					owed: utf8[0],
+					low: utf8[1],
+					high: utf8[2],
+					raw: `${frame.raw}${String.fromCharCode(byte)}`,
+				},
+			],
+		]
+	}
+
+	// Returns true when any previously seen max-length string shares the decoded `raw` prefix.
+	#hasBlockedUniquePrefix(seen: readonly string[], raw: string, max: number): boolean {
+		const decoded = SchemaMask.#decoder.decode(Uint8Array.from(raw, (char) => char.charCodeAt(0)))
+		for (const value of seen) {
+			if (Array.from(value).length === max && value.startsWith(decoded)) return true
+		}
+		return false
+	}
+
+	// Returns true when `nextRaw` completes a previously seen string at `max` code points.
+	#isBlockedFullUnique(rest: readonly MaskFrame[], max: number, nextRaw: string): boolean {
+		const parent = rest[rest.length - 1]
+		if (parent === undefined || parent.phase !== 'array') return false
+		if (SchemaMask.#measureOpenKeyUnits(nextRaw) !== max) return false
+		const decoded = SchemaMask.#decoder.decode(
+			Uint8Array.from(nextRaw, (char) => char.charCodeAt(0)),
+		)
+		const parsed = parseJSON(`"${decoded}"`)
+		if (typeof parsed !== 'string') return false
+		return parent.seen?.includes(parsed) === true
 	}
 
 	// Returns true when `nextRaw` completes a blocked key exactly at `names.max`.

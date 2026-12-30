@@ -7606,6 +7606,7 @@ export type SchemaNode =
 			readonly min: number
 			readonly max?: number
 			readonly prefix?: readonly number[]
+			readonly unique?: boolean
 	  }
 	| {
 			readonly form: 'object'
@@ -7681,6 +7682,7 @@ export type MaskFrame =
 			readonly stage: 'open' | 'after' | 'comma'
 			readonly count: number
 			readonly spaces: number
+			readonly seen?: readonly string[]
 	  }
 	| {
 			readonly phase: 'object'
@@ -7700,6 +7702,17 @@ export type MaskFrame =
 	| {
 			readonly phase: 'openKey'
 			readonly node: number
+			readonly escape: 0 | 1 | 2 | 3 | 4 | 5
+			readonly owed: number
+			readonly low: number
+			readonly high: number
+			readonly raw: string
+	  }
+	| {
+			readonly phase: 'unique'
+			readonly node: number
+			readonly min: number
+			readonly max: number
 			readonly escape: 0 | 1 | 2 | 3 | 4 | 5
 			readonly owed: number
 			readonly low: number
