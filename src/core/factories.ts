@@ -19,6 +19,8 @@ import type {
 	ChatTemplateInterface,
 	ChatTemplateOptions,
 	CLIPTokenizerInterface,
+	ClosureMaskInterface,
+	ClosureMaskOptions,
 	DiffuserAdapterInput,
 	DiffuserContext,
 	DiffuserInput,
@@ -223,6 +225,7 @@ import { KernelForward } from './forwards/KernelForward.js'
 import { Head } from './heads/Head.js'
 import { InferEmbedder } from './embedders/InferEmbedder.js'
 import { InferJudge } from './judges/InferJudge.js'
+import { ClosureMask } from './masks/ClosureMask.js'
 import { SchemaMask } from './masks/SchemaMask.js'
 import { SpanMask } from './masks/SpanMask.js'
 import { Peer } from './peers/Peer.js'
@@ -1671,6 +1674,26 @@ export async function createHTTPSource(
  */
 export function createSchemaMask(options: SchemaMaskOptions): SchemaMaskInterface {
 	return new SchemaMask(options)
+}
+
+/**
+ * Creates a closure mask enforcing dynamic identifier definition/reference closure on top of an
+ * inner `MaskInterface`, behind `ClosureMaskInterface`.
+ *
+ * @param options - Inner mask, tokenizer, declarative closure rule, and optional vocabulary bound
+ * @returns The closure mask
+ *
+ * @example
+ * ```ts
+ * const mask = createClosureMask({ inner, tokenizer, rule })
+ * const state = mask.clear()
+ * mask.accepts(state) // false
+ * ```
+ */
+export function createClosureMask<TInner extends MaskState = MaskState>(
+	options: ClosureMaskOptions<TInner>,
+): ClosureMaskInterface<TInner> {
+	return new ClosureMask(options)
 }
 
 /**

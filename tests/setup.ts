@@ -21,6 +21,8 @@ import type {
 	CacheState,
 	CLIPActivation,
 	CLIPArchitecture,
+	ClosureMaskState,
+	ClosureRule,
 	DeltaState,
 	Calibration,
 	ChatTemplateOptions,
@@ -277,6 +279,7 @@ import {
 	writeUnitRows,
 	buildVisionAttendArguments,
 	buildGELUTable,
+	ClosureMask,
 	compileSchemaGrammar,
 	computeMasses,
 	computeVisionLayout,
@@ -24226,5 +24229,220 @@ export function createEmbedBackboneLens(
 		section: (patch, sectionOptions) =>
 			backbone.section === undefined ? Promise.resolve() : backbone.section(patch, sectionOptions),
 		destroy: () => backbone.destroy(),
+	}
+}
+
+/**
+ * Builds an unconstrained `MaskInterface` over `vocabulary` for closure-mask unit proofs.
+ */
+export function buildOpenClosureInner(vocabulary: number): MaskInterface<MaskState> {
+	const initial: MaskState = Object.freeze({ key: 'open', accepted: true, free: false })
+	return {
+		clear: () => initial,
+		mask: () => undefined,
+		advance: () => initial,
+		bitset: (_state, size) => {
+			const words = new Uint32Array(Math.ceil(size / 32)).fill(0xffffffff)
+			const rem = size % 32
+			if (rem !== 0) words[words.length - 1] = 2 ** rem - 1
+			void vocabulary
+			return words
+		},
+	}
+}
+
+/**
+ * Builds a minimal `MaskInterface` returning a fixed forced token sequence for `ClosureMask.force` proofs.
+ */
+export function createFixedForceInner(
+	key: string,
+	forced: readonly number[],
+): MaskInterface<MaskState> {
+	const initial: MaskState = Object.freeze({ key, accepted: true, free: false })
+	return {
+		clear: () => initial,
+		mask: () => undefined,
+		advance: (state) => state,
+		force: () => forced,
+	}
+}
+
+/**
+ * Feeds UTF-8 bytes of `text` through `mask` token by token and returns admission and acceptance.
+ */
+export function feedClosureText(
+	mask: ClosureMask<MaskState>,
+	text: string,
+	vocabulary: number,
+): {
+	readonly ok: boolean
+	readonly state: ClosureMaskState<MaskState>
+	readonly offset: number
+	readonly accepted: boolean
+} {
+	const bytes = new TextEncoder().encode(text)
+	const progress = { state: mask.clear() }
+	for (let i = 0; i < bytes.length; i += 1) {
+		const token = bytes[i]
+		if (token === undefined) continue
+		const words = mask.bitset(progress.state, vocabulary)
+		const bit = words === undefined ? 1 : (words[token >>> 5] ?? 0) & (1 << (token & 31))
+		if (bit === 0) return { ok: false, state: progress.state, offset: i, accepted: false }
+		progress.state = mask.advance(progress.state, token)
+	}
+	return {
+		ok: true,
+		state: progress.state,
+		offset: bytes.length,
+		accepted: mask.accepts(progress.state),
+	}
+}
+
+/**
+ * Builds a `ClosureMask` wrapping a compact `SchemaMask` over the supplied tokenizer, schema, and rule.
+ */
+export function buildSchemaClosureMask(
+	tokenizer: Tokenizer,
+	vocabulary: number,
+	rule: ClosureRule,
+	schema: Readonly<Record<string, unknown>>,
+): ClosureMask {
+	const inner = new SchemaMask({
+		grammar: compileSchemaGrammar(schema),
+		tokenizer,
+		vocabulary,
+		compact: true,
+	})
+	return new ClosureMask({ inner, tokenizer, rule, vocabulary })
+}
+
+/**
+ * Compares `mask.bitset(state, vocabulary)` against brute-force `mask.advance` across every non-end token.
+ */
+export function scanClosureBitsetMismatches(
+	mask: ClosureMask<MaskState>,
+	state: ClosureMaskState<MaskState>,
+	vocabulary: number,
+	endToken: number,
+): readonly number[] {
+	const fastWords = mask.bitset(state, vocabulary)
+	const mismatches: number[] = []
+	for (let tid = 0; tid < vocabulary; tid += 1) {
+		if (tid === endToken) continue
+		const fastOk = ((fastWords?.[tid >>> 5] ?? 0) & (1 << (tid & 31))) !== 0
+		const oracle = { ok: true }
+		try {
+			mask.advance(state, tid)
+		} catch {
+			oracle.ok = false
+		}
+		if (fastOk !== oracle.ok) mismatches.push(tid)
+	}
+	return mismatches
+}
+
+/**
+ * Creates one gated single-token `AsyncGenerator` yielding `token` once `slot.release` resolves.
+ */
+function createGateIterator(
+	slot:
+		| {
+				readonly started: PromiseWithResolvers<void>
+				readonly release: PromiseWithResolvers<void>
+		  }
+		| undefined,
+	token: number,
+): AsyncGenerator<number, GenerationResult> {
+	const state = { yielded: false, done: false }
+	return {
+		next: async () => {
+			if (state.done) return { done: true, value: { reason: 'end' } }
+			if (!state.yielded) {
+				state.yielded = true
+				slot?.started.resolve()
+				await slot?.release.promise
+				return { done: false, value: token }
+			}
+			state.done = true
+			return { done: true, value: { reason: 'end' } }
+		},
+		return: async (value) => {
+			state.done = true
+			slot?.release.resolve()
+			return { done: true, value: await value }
+		},
+		throw: async (error) => {
+			state.done = true
+			slot?.release.resolve()
+			throw error
+		},
+		[Symbol.asyncIterator]() {
+			return this
+		},
+		async [Symbol.asyncDispose]() {
+			state.done = true
+			slot?.release.resolve()
+		},
+	}
+}
+
+/**
+ * Wraps a real `BackboneInterface` with controllable per-call generation gates and adapt recording
+ * for shared-backbone sibling `InferProvider` proofs.
+ */
+export function createSharedGateBackbone(
+	backbone: BackboneInterface,
+	gateCount: number,
+): {
+	readonly backbone: BackboneInterface
+	readonly adaptCalls: Array<string | undefined>
+	readonly gates: ReadonlyArray<{
+		readonly started: PromiseWithResolvers<void>
+		readonly release: PromiseWithResolvers<void>
+	}>
+} {
+	const adaptCalls: Array<string | undefined> = []
+	const gates = Array.from({ length: gateCount }, () => ({
+		started: Promise.withResolvers<void>(),
+		release: Promise.withResolvers<void>(),
+	}))
+	const gateCounter = { next: 0 }
+	return {
+		adaptCalls,
+		gates,
+		backbone: {
+			get architecture() {
+				return backbone.architecture
+			},
+			get digest() {
+				return backbone.digest
+			},
+			get tokenizer() {
+				return backbone.tokenizer
+			},
+			get strict() {
+				return backbone.strict
+			},
+			get limit() {
+				return backbone.limit
+			},
+			get adapter() {
+				return backbone.adapter
+			},
+			adapt: async (target, adaptOptions) => {
+				adaptCalls.push(target?.digest)
+				await backbone.adapt?.(target, adaptOptions)
+			},
+			evict: async (digests) => backbone.evict?.(digests),
+			embed: (tokens, depth, sig) => backbone.embed(tokens, depth, sig),
+			predict: (seq, sig) => backbone.predict(seq, sig),
+			generate: () => {
+				const token = backbone.tokenizer.encode('ok', { special: false })[0] ?? 0
+				const slot = gates[gateCounter.next]
+				gateCounter.next += 1
+				return createGateIterator(slot, token)
+			},
+			destroy: () => backbone.destroy(),
+		},
 	}
 }

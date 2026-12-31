@@ -18,6 +18,7 @@ import type {
 	ChatFormatResult,
 	ChatParserInterface,
 	ChatTemplateInterface,
+	ClosureRule,
 	Digest,
 	DrafterInterface,
 	EncoderInterface,
@@ -103,8 +104,10 @@ import {
 import { AdapterManager } from '../adapters/AdapterManager.js'
 import { ChatTemplate } from '../chats/ChatTemplate.js'
 import { ThinkParser } from '../chats/ThinkParser.js'
-import { isPositiveInteger, isThinkOptions } from '../validators.js'
+import { isClosureRule, isPositiveInteger, isThinkOptions } from '../validators.js'
 import { AnswerMask } from '../masks/AnswerMask.js'
+import { ClosureMask } from '../masks/ClosureMask.js'
+import { ProseMask } from '../masks/ProseMask.js'
 import { SchemaMask } from '../masks/SchemaMask.js'
 import { SpanMask } from '../masks/SpanMask.js'
 import { Sampler } from '../samplers/Sampler.js'
@@ -201,6 +204,33 @@ import { Sampler } from '../samplers/Sampler.js'
  */
 export class InferProvider implements InferProviderInterface {
 	static readonly #textDecoder = new TextDecoder()
+	// Shares adapter-epoch locking and default binding across sibling providers on one backbone object.
+	// A `Backbone` and a wrapping `BatchScheduler` have distinct object identities and gate keys.
+	// Evicted weights from one sibling reload from source if another sibling references them later.
+	static readonly #gates = new WeakMap<
+		object,
+		{
+			readonly waiters: Array<{
+				readonly mode: 'read' | 'write'
+				readonly targetKey: string | undefined
+				readonly requestedInput: string | readonly string[] | undefined
+				readonly localRevision: number
+				readonly gateRevision: number
+				readonly provider: InferProvider
+				readonly resolve: (enteredAsWriter: boolean) => void
+				readonly reject: (error: unknown) => void
+			}>
+			readonly activeWaiters: Set<object>
+			defaultAdapter: AdapterInterface | undefined
+			defaultDirty: boolean
+			revision: number
+			overridden: boolean
+			overrideKey: string | undefined
+			activeReaders: number
+			readerTargetKey: string | undefined
+			writerActive: boolean
+		}
+	>()
 	readonly #id: string
 	readonly #name: string
 	readonly #model: string
@@ -221,32 +251,40 @@ export class InferProvider implements InferProviderInterface {
 	readonly #drafter: DrafterInterface | undefined
 	readonly #truncate: boolean
 	readonly #compact: boolean
+	readonly #prose: boolean
 	readonly #timeout: number | undefined
 	readonly #trust: boolean
 	readonly #adapters: AdapterManager
+	readonly #gate: {
+		readonly waiters: Array<{
+			readonly mode: 'read' | 'write'
+			readonly targetKey: string | undefined
+			readonly requestedInput: string | readonly string[] | undefined
+			readonly localRevision: number
+			readonly gateRevision: number
+			readonly provider: InferProvider
+			readonly resolve: (enteredAsWriter: boolean) => void
+			readonly reject: (error: unknown) => void
+		}>
+		readonly activeWaiters: Set<object>
+		defaultAdapter: AdapterInterface | undefined
+		defaultDirty: boolean
+		revision: number
+		overridden: boolean
+		overrideKey: string | undefined
+		activeReaders: number
+		readerTargetKey: string | undefined
+		writerActive: boolean
+	}
 	// Holds at most `ADAPTER_SUM_LIMIT` compositions, the least recently used first.
 	readonly #composed = new Map<
 		string,
 		{ readonly adapter: AdapterInterface; readonly sources: readonly AdapterInterface[] }
 	>()
 	readonly #masks = new Map<string, SchemaMask>()
-	readonly #gateWaiters: Array<{
-		readonly mode: 'read' | 'write'
-		readonly targetKey: string | undefined
-		readonly requestedInput: string | readonly string[] | undefined
-		readonly revision: number
-		readonly resolve: (enteredAsWriter: boolean) => void
-		readonly reject: (error: unknown) => void
-	}> = []
-	readonly #activeWaiters = new Set<object>()
-	#defaultAdapter: AdapterInterface | undefined
-	#defaultDirty = false
+	readonly #closureMasks = new Map<string, ClosureMask>()
+	#proseMask: ProseMask | undefined
 	#adapterRevision = 0
-	#overridden = false
-	#overrideKey: string | undefined
-	#activeReaders = 0
-	#readerTargetKey: string | undefined
-	#writerActive = false
 	#cachedTokenizer: TokenizerInterface | undefined
 	#specials: ReadonlySet<number> | undefined
 	#specialThink: boolean | undefined
@@ -304,7 +342,10 @@ export class InferProvider implements InferProviderInterface {
 				adapters: optionalOption((value): value is Readonly<Record<string, AdapterInterface>> =>
 					isRecord(value),
 				),
-				mask: optionalOption((value): value is { readonly compact?: boolean } => isRecord(value)),
+				mask: optionalOption(
+					(value): value is { readonly compact?: boolean; readonly prose?: boolean } =>
+						isRecord(value),
+				),
 			} satisfies OptionFieldsFor<InferProviderOptions>,
 			{
 				door: 'InferProvider',
@@ -332,7 +373,10 @@ export class InferProvider implements InferProviderInterface {
 					if (candidate.mask !== undefined) {
 						resolveOptions(
 							candidate.mask,
-							{ compact: defaultOption(isBoolean, false) },
+							{
+								compact: defaultOption(isBoolean, false),
+								prose: defaultOption(isBoolean, false),
+							},
 							{
 								door: 'InferProvider',
 								refuse: (fault) => {
@@ -385,15 +429,30 @@ export class InferProvider implements InferProviderInterface {
 		this.#drafter = resolved.drafter
 		this.#truncate = resolved.truncate
 		this.#compact = resolved.mask?.compact ?? false
+		this.#prose = resolved.mask?.prose ?? false
 		this.#timeout = resolved.timeout
 		this.#trust = resolved.trust
+		const previousGate = InferProvider.#gates.get(backbone)
+		const sharedGate = previousGate ?? {
+			waiters: [],
+			activeWaiters: new Set(),
+			defaultAdapter: backbone.adapter,
+			defaultDirty: false,
+			revision: 0,
+			overridden: false,
+			overrideKey: undefined,
+			activeReaders: 0,
+			readerTargetKey: undefined,
+			writerActive: false,
+		}
+		if (previousGate === undefined) InferProvider.#gates.set(backbone, sharedGate)
+		this.#gate = sharedGate
 		this.#adapters = new AdapterManager({
 			architecture: backbone.architecture,
 			base: backbone.digest,
 			...pickDefined({ adapters: resolved.adapters }),
 			change: (removed, replacement) => this.#handleAdaptersChange(removed, replacement),
 		})
-		this.#defaultAdapter = backbone.adapter
 	}
 
 	get id(): string {
@@ -479,10 +538,11 @@ export class InferProvider implements InferProviderInterface {
 		await this.#acquireWriter(options?.signal)
 		try {
 			await this.#backbone.adapt(target, options)
-			this.#defaultAdapter = this.#backbone.adapter
-			this.#overridden = false
-			this.#overrideKey = undefined
-			this.#defaultDirty = false
+			this.#gate.defaultAdapter = this.#backbone.adapter
+			this.#gate.overridden = false
+			this.#gate.overrideKey = undefined
+			this.#gate.defaultDirty = false
+			this.#gate.revision += 1
 		} finally {
 			this.#releaseWriter()
 		}
@@ -552,7 +612,8 @@ export class InferProvider implements InferProviderInterface {
 		const format = this.#format
 		const {
 			tokenizer,
-			schemaMask,
+			activeMask,
+			hasSchema,
 			think,
 			reasons,
 			settings,
@@ -567,13 +628,14 @@ export class InferProvider implements InferProviderInterface {
 		// A model can write a closing tag of ordinary ids with other ids than the mask matches.
 		const gated =
 			reasons &&
-			(schemaMask !== undefined || (this.#bounds !== undefined && opened && specialThink))
+			(hasSchema ||
+				((this.#bounds !== undefined || activeMask !== undefined) && opened && specialThink))
 		const specialTool = this.#resolveSpecialTool(tokenizer)
 		const idDrivenFormat =
 			format !== undefined &&
 			!this.#trust &&
 			specialThink &&
-			((gated && schemaMask !== undefined) || (tools?.length ?? 0) === 0 || specialTool)
+			((gated && hasSchema) || (tools?.length ?? 0) === 0 || specialTool)
 		const idDrivenTemplate = format === undefined && think === true && !this.#trust && specialThink
 		const parser: ChatParserInterface | undefined =
 			reader ?? (idDrivenTemplate ? new ThinkParser({ open: gated || opened }) : undefined)
@@ -613,14 +675,15 @@ export class InferProvider implements InferProviderInterface {
 			const rows = countSequenceRows(prompt)
 			const spanMask = gated
 				? this.#resolveGenerationMask(
-						schemaMask,
+						activeMask,
+						hasSchema,
 						opened,
 						(tools?.length ?? 0) > 0,
 						this.#shift === undefined ? this.#backbone.limit - rows : Number.POSITIVE_INFINITY,
 						tokenizer,
 					)
 				: undefined
-			const mask = spanMask ?? schemaMask
+			const mask = spanMask ?? activeMask
 			const slot = messages[0]?.id
 			// The conversation is every message but a last assistant message, which the prompt continues;
 			// the head is its leading system message, where another of its messages follows, so the two
@@ -695,7 +758,7 @@ export class InferProvider implements InferProviderInterface {
 								? 'transition'
 								: nextSpan?.phase !== 'inner'
 									? 'free'
-									: schemaMask === undefined
+									: !hasSchema
 										? 'none'
 										: 'inner'
 					const incoming = this.#decodeStep(
@@ -821,21 +884,23 @@ export class InferProvider implements InferProviderInterface {
 		)
 		for (const [key] of stale) this.#composed.delete(key)
 		this.#evict([...removedDigests, ...stale.map(([, { adapter }]) => adapter.digest)])
-		if (this.#defaultAdapter === undefined) return
+		if (this.#gate.defaultAdapter === undefined) return
 		const hit =
-			removedDigests.has(this.#defaultAdapter.digest) ||
-			(this.#defaultAdapter.members?.some((member) => removedDigests.has(member.digest)) ?? false)
+			removedDigests.has(this.#gate.defaultAdapter.digest) ||
+			(this.#gate.defaultAdapter.members?.some((member) => removedDigests.has(member.digest)) ??
+				false)
 		if (!hit) return
 		if (
 			replacement !== undefined &&
 			removed.length === 1 &&
-			this.#defaultAdapter.digest === removed[0]?.digest
+			this.#gate.defaultAdapter.digest === removed[0]?.digest
 		) {
-			this.#defaultAdapter = replacement
+			this.#gate.defaultAdapter = replacement
 		} else {
-			this.#defaultAdapter = undefined
+			this.#gate.defaultAdapter = undefined
 		}
-		this.#defaultDirty = true
+		this.#gate.defaultDirty = true
+		this.#gate.revision += 1
 	}
 
 	// Asks the backbone to drop the resident weights of each digest that no registered adapter, member
@@ -1019,32 +1084,33 @@ export class InferProvider implements InferProviderInterface {
 			  },
 		signal: AbortSignal,
 	): Promise<string | readonly string[] | undefined> {
-		const startRevision = this.#adapterRevision
+		const startLocalRevision = this.#adapterRevision
+		const startGateRevision = this.#gate.revision
 		const currentKey = this.#adapterKey(this.#backbone.adapter)
-		if (this.#overridden && currentKey !== this.#overrideKey) {
-			this.#overridden = false
-			this.#overrideKey = undefined
+		if (this.#gate.overridden && currentKey !== this.#gate.overrideKey) {
+			this.#gate.overridden = false
+			this.#gate.overrideKey = undefined
 		}
 		const restoreDefault =
-			initialRequest.mode === 'default' && (this.#overridden || this.#defaultDirty)
+			initialRequest.mode === 'default' && (this.#gate.overridden || this.#gate.defaultDirty)
 		const desiredAdapter =
 			initialRequest.mode === 'override'
 				? initialRequest.adapter
 				: restoreDefault
-					? this.#defaultAdapter
+					? this.#gate.defaultAdapter
 					: this.#backbone.adapter
 		const targetKey = this.#adapterKey(desiredAdapter)
-		const gate = Promise.withResolvers<boolean>()
+		const deferred = Promise.withResolvers<boolean>()
 		if (
-			!this.#writerActive &&
-			this.#gateWaiters.length === 0 &&
+			!this.#gate.writerActive &&
+			this.#gate.waiters.length === 0 &&
 			!restoreDefault &&
-			(this.#activeReaders === 0 || this.#readerTargetKey === targetKey) &&
+			(this.#gate.activeReaders === 0 || this.#gate.readerTargetKey === targetKey) &&
 			currentKey === targetKey
 		) {
-			this.#activeReaders += 1
-			this.#readerTargetKey = targetKey
-			gate.resolve(false)
+			this.#gate.activeReaders += 1
+			this.#gate.readerTargetKey = targetKey
+			deferred.resolve(false)
 		} else if (signal.aborted) {
 			throw new ProviderAbortError({ content: '' })
 		} else {
@@ -1052,72 +1118,74 @@ export class InferProvider implements InferProviderInterface {
 				mode: 'read' as const,
 				targetKey,
 				requestedInput,
-				revision: startRevision,
-				resolve: gate.resolve,
-				reject: gate.reject,
+				localRevision: startLocalRevision,
+				gateRevision: startGateRevision,
+				provider: this,
+				resolve: deferred.resolve,
+				reject: deferred.reject,
 			}
-			this.#activeWaiters.add(waiter)
+			this.#gate.activeWaiters.add(waiter)
 			signal.addEventListener(
 				'abort',
 				() => {
-					if (!this.#activeWaiters.delete(waiter)) return
-					const idx = this.#gateWaiters.indexOf(waiter)
-					if (idx !== -1) this.#gateWaiters.splice(idx, 1)
+					if (!this.#gate.activeWaiters.delete(waiter)) return
+					const idx = this.#gate.waiters.indexOf(waiter)
+					if (idx !== -1) this.#gate.waiters.splice(idx, 1)
 					waiter.reject(new ProviderAbortError({ content: '' }))
 					this.#pumpGate()
 				},
 				{ once: true },
 			)
-			this.#gateWaiters.push(waiter)
+			this.#gate.waiters.push(waiter)
 			this.#pumpGate()
 		}
-		const enteredAsWriter = await gate.promise
+		const enteredAsWriter = await deferred.promise
 		if (enteredAsWriter) {
 			try {
 				if (signal.aborted) throw new ProviderAbortError({ content: '' })
 				const effectiveRequest =
-					initialRequest.mode === 'override' && this.#adapterRevision !== startRevision
+					initialRequest.mode === 'override' && this.#adapterRevision !== startLocalRevision
 						? this.#resolveRequestedAdapter(requestedInput)
 						: initialRequest
 				const current = this.#backbone.adapter
-				if (this.#overridden && this.#adapterKey(current) !== this.#overrideKey) {
-					this.#overridden = false
-					this.#overrideKey = undefined
+				if (this.#gate.overridden && this.#adapterKey(current) !== this.#gate.overrideKey) {
+					this.#gate.overridden = false
+					this.#gate.overrideKey = undefined
 				}
 				const nextRestore =
-					effectiveRequest.mode === 'default' && (this.#overridden || this.#defaultDirty)
+					effectiveRequest.mode === 'default' && (this.#gate.overridden || this.#gate.defaultDirty)
 				const nextAdapter =
 					effectiveRequest.mode === 'override'
 						? effectiveRequest.adapter
 						: nextRestore
-							? this.#defaultAdapter
+							? this.#gate.defaultAdapter
 							: current
 				const needsSwitch =
 					current?.digest !== nextAdapter?.digest || current?.scale !== nextAdapter?.scale
 				if (needsSwitch && this.#backbone.adapt !== undefined) {
-					if (effectiveRequest.mode === 'override' && !this.#overridden) {
-						this.#defaultAdapter = current
+					if (effectiveRequest.mode === 'override' && !this.#gate.overridden) {
+						this.#gate.defaultAdapter = current
 					}
 					await this.#backbone.adapt(nextAdapter, { signal })
-				} else if (effectiveRequest.mode === 'override' && !this.#overridden) {
-					this.#defaultAdapter = current
+				} else if (effectiveRequest.mode === 'override' && !this.#gate.overridden) {
+					this.#gate.defaultAdapter = current
 				}
 				if (effectiveRequest.mode === 'override') {
-					this.#overridden = true
-					this.#overrideKey = this.#adapterKey(this.#backbone.adapter)
+					this.#gate.overridden = true
+					this.#gate.overrideKey = this.#adapterKey(this.#backbone.adapter)
 				} else if (nextRestore) {
-					this.#overridden = false
-					this.#overrideKey = undefined
-					this.#defaultDirty = false
+					this.#gate.overridden = false
+					this.#gate.overrideKey = undefined
+					this.#gate.defaultDirty = false
 				}
 				const activeKey = this.#adapterKey(this.#backbone.adapter)
-				this.#writerActive = false
-				this.#activeReaders = 1
-				this.#readerTargetKey = activeKey
+				this.#gate.writerActive = false
+				this.#gate.activeReaders = 1
+				this.#gate.readerTargetKey = activeKey
 				this.#pumpGate()
 				return this.#resolveActiveAdapterLabel(effectiveRequest)
 			} catch (error) {
-				this.#writerActive = false
+				this.#gate.writerActive = false
 				this.#pumpGate()
 				if (signal.aborted) {
 					throw new ProviderAbortError(
@@ -1133,8 +1201,12 @@ export class InferProvider implements InferProviderInterface {
 
 	// Acquires an exclusive writer lease for `provider.adapt()`.
 	async #acquireWriter(signal: AbortSignal | undefined): Promise<void> {
-		if (!this.#writerActive && this.#activeReaders === 0 && this.#gateWaiters.length === 0) {
-			this.#writerActive = true
+		if (
+			!this.#gate.writerActive &&
+			this.#gate.activeReaders === 0 &&
+			this.#gate.waiters.length === 0
+		) {
+			this.#gate.writerActive = true
 			return
 		}
 		if (signal?.aborted) {
@@ -1143,22 +1215,24 @@ export class InferProvider implements InferProviderInterface {
 				cause: signal.reason,
 			})
 		}
-		const gate = Promise.withResolvers<boolean>()
+		const deferred = Promise.withResolvers<boolean>()
 		const waiter = {
 			mode: 'write' as const,
 			targetKey: undefined,
 			requestedInput: undefined,
-			revision: this.#adapterRevision,
-			resolve: gate.resolve,
-			reject: gate.reject,
+			localRevision: this.#adapterRevision,
+			gateRevision: this.#gate.revision,
+			provider: this,
+			resolve: deferred.resolve,
+			reject: deferred.reject,
 		}
-		this.#activeWaiters.add(waiter)
+		this.#gate.activeWaiters.add(waiter)
 		signal?.addEventListener(
 			'abort',
 			() => {
-				if (!this.#activeWaiters.delete(waiter)) return
-				const idx = this.#gateWaiters.indexOf(waiter)
-				if (idx !== -1) this.#gateWaiters.splice(idx, 1)
+				if (!this.#gate.activeWaiters.delete(waiter)) return
+				const idx = this.#gate.waiters.indexOf(waiter)
+				if (idx !== -1) this.#gate.waiters.splice(idx, 1)
 				waiter.reject(
 					new InferError('The adapter switch was aborted.', {
 						code: 'ABORT',
@@ -1169,79 +1243,89 @@ export class InferProvider implements InferProviderInterface {
 			},
 			{ once: true },
 		)
-		this.#gateWaiters.push(waiter)
+		this.#gate.waiters.push(waiter)
 		this.#pumpGate()
-		await gate.promise
+		await deferred.promise
 	}
 
 	// Releases one reader lease and advances queued writers or readers.
 	#releaseReader(): void {
-		if (this.#activeReaders > 0) this.#activeReaders -= 1
-		if (this.#activeReaders === 0) {
-			this.#readerTargetKey = undefined
+		if (this.#gate.activeReaders > 0) this.#gate.activeReaders -= 1
+		if (this.#gate.activeReaders === 0) {
+			this.#gate.readerTargetKey = undefined
 			this.#pumpGate()
 		}
 	}
 
 	// Releases the exclusive writer lease and advances queued writers or readers.
 	#releaseWriter(): void {
-		this.#writerActive = false
+		this.#gate.writerActive = false
 		this.#pumpGate()
 	}
 
-	// Advances FIFO waiters on the adapter-epoch readers-writer gate without writer starvation.
+	// Advances FIFO waiters on the shared backbone adapter-epoch readers-writer gate without writer starvation.
 	#pumpGate(): void {
-		if (this.#writerActive) return
-		const head = this.#gateWaiters[0]
+		if (this.#gate.writerActive) return
+		const head = this.#gate.waiters[0]
 		if (head === undefined) return
 		const activeKey = this.#adapterKey(this.#backbone.adapter)
-		if (this.#overridden && activeKey !== this.#overrideKey) {
-			this.#overridden = false
-			this.#overrideKey = undefined
+		if (this.#gate.overridden && activeKey !== this.#gate.overrideKey) {
+			this.#gate.overridden = false
+			this.#gate.overrideKey = undefined
 		}
 		if (head.mode === 'write') {
-			if (this.#activeReaders > 0) return
-			this.#gateWaiters.shift()
-			this.#activeWaiters.delete(head)
-			this.#writerActive = true
+			if (this.#gate.activeReaders > 0) return
+			this.#gate.waiters.shift()
+			this.#gate.activeWaiters.delete(head)
+			this.#gate.writerActive = true
 			head.resolve(true)
 			return
 		}
 		const effectiveRestore =
-			head.requestedInput === undefined && (this.#overridden || this.#defaultDirty)
+			head.requestedInput === undefined && (this.#gate.overridden || this.#gate.defaultDirty)
 		const effectiveKey =
 			head.requestedInput !== undefined
 				? head.targetKey
 				: effectiveRestore
-					? this.#adapterKey(this.#defaultAdapter)
+					? this.#adapterKey(this.#gate.defaultAdapter)
 					: activeKey
 		const needsSwitch =
-			effectiveRestore || effectiveKey !== activeKey || head.revision !== this.#adapterRevision
+			effectiveRestore ||
+			effectiveKey !== activeKey ||
+			head.localRevision !== head.provider.#adapterRevision ||
+			head.gateRevision !== this.#gate.revision
 		if (needsSwitch) {
-			if (this.#activeReaders > 0) return
-			this.#gateWaiters.shift()
-			this.#activeWaiters.delete(head)
-			this.#writerActive = true
+			if (this.#gate.activeReaders > 0) return
+			this.#gate.waiters.shift()
+			this.#gate.activeWaiters.delete(head)
+			this.#gate.writerActive = true
 			head.resolve(true)
 			return
 		}
-		if (this.#activeReaders > 0 && this.#readerTargetKey !== effectiveKey) return
+		if (this.#gate.activeReaders > 0 && this.#gate.readerTargetKey !== effectiveKey) return
 		for (;;) {
-			const next = this.#gateWaiters[0]
+			const next = this.#gate.waiters[0]
 			if (next === undefined || next.mode !== 'read') return
 			const nextRestore =
-				next.requestedInput === undefined && (this.#overridden || this.#defaultDirty)
+				next.requestedInput === undefined && (this.#gate.overridden || this.#gate.defaultDirty)
 			const nextKey =
 				next.requestedInput !== undefined
 					? next.targetKey
 					: nextRestore
-						? this.#adapterKey(this.#defaultAdapter)
+						? this.#adapterKey(this.#gate.defaultAdapter)
 						: activeKey
-			if (nextRestore || nextKey !== activeKey || next.revision !== this.#adapterRevision) return
-			this.#gateWaiters.shift()
-			this.#activeWaiters.delete(next)
-			this.#activeReaders += 1
-			this.#readerTargetKey = activeKey
+			if (
+				nextRestore ||
+				nextKey !== activeKey ||
+				next.localRevision !== next.provider.#adapterRevision ||
+				next.gateRevision !== this.#gate.revision
+			) {
+				return
+			}
+			this.#gate.waiters.shift()
+			this.#gate.activeWaiters.delete(next)
+			this.#gate.activeReaders += 1
+			this.#gate.readerTargetKey = activeKey
 			next.resolve(false)
 		}
 	}
@@ -1314,7 +1398,8 @@ export class InferProvider implements InferProviderInterface {
 		options: InferProviderStreamOptions | undefined,
 	): {
 		readonly tokenizer: TokenizerInterface
-		readonly schemaMask: SchemaMask | undefined
+		readonly activeMask: MaskInterface | undefined
+		readonly hasSchema: boolean
 		readonly think: boolean | undefined
 		readonly reasons: boolean
 		readonly settings: ChatFormatOptions
@@ -1327,13 +1412,33 @@ export class InferProvider implements InferProviderInterface {
 		const encoder = this.#encoder
 		const requestedThink = options?.think ?? this.#think
 		checkProviderRequest(messages, tools, chat !== undefined, encoder !== undefined)
+		const hasSchema = options?.schema !== undefined
+		if (options?.closure !== undefined) {
+			if (!hasSchema) {
+				throw new InferError('A closure rule requires options.schema.', {
+					code: 'ARGUMENT',
+					context: { field: 'closure' },
+				})
+			}
+			if (!isClosureRule(options.closure)) {
+				throw new InferError('Infer provider received an invalid closure rule.', {
+					code: 'ARGUMENT',
+					context: { field: 'closure' },
+				})
+			}
+		}
 		const { digest, limit, tokenizer } = this.#backbone
 		const last = messages.at(-1)
 		const prefill = last?.role === 'assistant' && last.content !== ''
-		const schemaMask = this.#resolveMask(options?.schema, tokenizer)
-		const think = requestedThink ?? (schemaMask === undefined ? undefined : false)
+		const activeMask = this.#resolveMask(
+			options?.schema,
+			options?.closure,
+			(tools?.length ?? 0) > 0,
+			tokenizer,
+		)
+		const think = requestedThink ?? (hasSchema ? false : undefined)
 		const reasons = think === true && !prefill
-		if (reasons && schemaMask !== undefined && !this.#resolveSpecialThink(tokenizer)) {
+		if (reasons && hasSchema && !this.#resolveSpecialThink(tokenizer)) {
 			throw new InferError(
 				`Reasoning beside a schema needs a tokenizer that holds ${JSON.stringify(THINK_CLOSE)} as one special token.`,
 				{ code: 'ARGUMENT', context: { think: true } },
@@ -1344,7 +1449,7 @@ export class InferProvider implements InferProviderInterface {
 			...(tools === undefined || tools.length === 0 ? {} : { tools }),
 		}
 		const framed = this.#renderPrompt(messages, chat, settings, think, tools, tokenizer, false)
-		const prepared = { tokenizer, schemaMask, think, reasons, settings, framed }
+		const prepared = { tokenizer, activeMask, hasSchema, think, reasons, settings, framed }
 		const cut = this.#truncate ? limit - 1 : undefined
 		if (encoder === undefined) {
 			const sequence = buildProviderSequence(tokenizer, framed, [], cut)
@@ -1407,6 +1512,8 @@ export class InferProvider implements InferProviderInterface {
 		if (this.#cachedTokenizer === tokenizer) return
 		this.#cachedTokenizer = tokenizer
 		this.#masks.clear()
+		this.#closureMasks.clear()
+		this.#proseMask = undefined
 		this.#specials = undefined
 		this.#specialThink = undefined
 		this.#specialTool = undefined
@@ -1498,14 +1605,12 @@ export class InferProvider implements InferProviderInterface {
 		return open
 	}
 
-	// Resolves or caches a compiled SchemaMask instance keyed by canonical schema representation.
-	#resolveMask(
-		schema: SchemaDocument | undefined,
+	// Resolves or caches a compiled SchemaMask for `schema` under `schemaKey`.
+	#resolveSchemaMask(
+		schema: SchemaDocument,
+		schemaKey: string | undefined,
 		tokenizer: TokenizerInterface,
-	): SchemaMask | undefined {
-		this.#invalidateTokenizer(tokenizer)
-		if (schema === undefined) return undefined
-		const schemaKey = buildSchemaKey(schema)
+	): SchemaMask {
 		if (schemaKey === undefined) {
 			return new SchemaMask({
 				grammar: compileSchemaGrammar(schema),
@@ -1534,10 +1639,53 @@ export class InferProvider implements InferProviderInterface {
 		return built
 	}
 
+	// Resolves or caches a SchemaMask (optionally wrapped in ClosureMask) or ProseMask for unschematized tool-free calls.
+	#resolveMask(
+		schema: SchemaDocument | undefined,
+		closure: ClosureRule | undefined,
+		advertisedTools: boolean,
+		tokenizer: TokenizerInterface,
+	): MaskInterface | undefined {
+		this.#invalidateTokenizer(tokenizer)
+		if (schema === undefined) {
+			if (!this.#prose || advertisedTools) return undefined
+			if (this.#proseMask === undefined) {
+				this.#proseMask = new ProseMask({
+					tokenizer,
+					refused: [...new Set([...tokenizer.specials, ...tokenizer.ends])],
+				})
+			}
+			return this.#proseMask
+		}
+		const schemaKey = buildSchemaKey(schema)
+		const base = this.#resolveSchemaMask(schema, schemaKey, tokenizer)
+		if (closure === undefined) return base
+		const vocabulary = this.#backbone.architecture.vocabulary
+		const ruleKey = buildSchemaKey(closure)
+		if (schemaKey === undefined || ruleKey === undefined) {
+			return new ClosureMask({ inner: base, tokenizer, rule: closure, vocabulary })
+		}
+		const closureKey = `${schemaKey}\0${ruleKey}`
+		const cachedClosure = this.#closureMasks.get(closureKey)
+		if (cachedClosure !== undefined) {
+			this.#closureMasks.delete(closureKey)
+			this.#closureMasks.set(closureKey, cachedClosure)
+			return cachedClosure
+		}
+		const wrapped = new ClosureMask({ inner: base, tokenizer, rule: closure, vocabulary })
+		if (this.#closureMasks.size >= PROVIDER_MASK_CACHE) {
+			const oldest = this.#closureMasks.keys().next().value
+			if (oldest !== undefined) this.#closureMasks.delete(oldest)
+		}
+		this.#closureMasks.set(closureKey, wrapped)
+		return wrapped
+	}
+
 	// Gates the answer behind THINK_CLOSE, bounded where the provider's options yield a limit in the
-	// `window` of rows after the prompt; returns undefined for an answer with neither a schema nor a limit.
+	// `window` of rows after the prompt; returns undefined for an answer with neither a mask nor a limit.
 	#resolveGenerationMask(
-		schemaMask: SchemaMask | undefined,
+		activeMask: MaskInterface | undefined,
+		hasSchema: boolean,
 		opened: boolean,
 		advertised: boolean,
 		window: number,
@@ -1546,24 +1694,23 @@ export class InferProvider implements InferProviderInterface {
 		const open = this.#resolveThinkCloseOpen(tokenizer)
 		const bounds = this.#bounds
 		if (bounds === undefined) {
-			return schemaMask === undefined ? undefined : new SpanMask({ inner: schemaMask, open })
+			return activeMask === undefined ? undefined : new SpanMask({ inner: activeMask, open })
 		}
 		const cue = bounds.cue === undefined ? [] : this.#encodeText(bounds.cue, tokenizer)
-		const closing =
-			schemaMask === undefined ? [...open, ...this.#resolveLineBreak(tokenizer)] : open
+		const closing = hasSchema ? open : [...open, ...this.#resolveLineBreak(tokenizer)]
 		const room = Math.min(this.#limit ?? Number.POSITIVE_INFINITY, window)
 		const limit = computeThinkLimit(bounds, room, cue.length + closing.length)
 		if (limit === undefined) {
-			return schemaMask === undefined ? undefined : new SpanMask({ inner: schemaMask, open })
+			return activeMask === undefined ? undefined : new SpanMask({ inner: activeMask, open })
 		}
 		const denied = [...new Set([...tokenizer.specials, ...tokenizer.ends])]
 		const tag = findSpecialToken(tokenizer, THINK_OPEN)
 		// Beside a schema, a model whose prompt opens no think block opens it itself.
 		const refused = denied.filter(
-			(id) => !open.includes(id) && (schemaMask === undefined || opened || id !== tag),
+			(id) => !open.includes(id) && (!hasSchema || opened || id !== tag),
 		)
 		const inner: MaskInterface =
-			schemaMask ??
+			activeMask ??
 			new AnswerMask({
 				tokenizer,
 				// A tool call opens with its own special tag, so tools leave only the ends and think tags out.

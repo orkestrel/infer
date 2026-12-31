@@ -3196,6 +3196,16 @@ export const SCHEMA_SPACE_LIMIT = 16
 export const SCHEMA_FORCE_LIMIT = 128
 
 /**
+ * Holds the maximum cached bitset states retained per `ClosureMask` instance.
+ *
+ * @example
+ * ```ts
+ * CLOSURE_MASK_CACHE_LIMIT // 256
+ * ```
+ */
+export const CLOSURE_MASK_CACHE_LIMIT = 256
+
+/**
  * Holds the maximum non-opening tokens admitted while `ProseMask` remains in an owed phase before
  * refusing non-opening tokens in `owed2`.
  *

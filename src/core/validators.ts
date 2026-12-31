@@ -14,6 +14,9 @@ import type {
 	ByteSourceInterface,
 	CacheFormat,
 	CacheState,
+	ClosureField,
+	ClosureMaskState,
+	ClosureRule,
 	CLIPTokenizerInterface,
 	CompactDither,
 	DeltaSnapshot,
@@ -138,6 +141,7 @@ import {
 	SHA256_PATTERN,
 	STACKED_TARGETS,
 } from './constants.js'
+import { matchesClosureFieldOverlap } from './helpers.js'
 
 /**
  * Checks whether a value is absent from a JSON document: `undefined` or `null`.
@@ -2939,5 +2943,353 @@ export function isDiffuserAdapter(value: unknown): value is DiffuserAdapterInter
 			pairs.length > 0 &&
 			isFunction(scaled)
 		)
+	})
+}
+
+/**
+ * Checks whether a value is a valid {@link ClosureRule}, refusing zero branches, selector/values
+ * mismatches, duplicate branch values, undeclared or duplicate scopes, overlapping fields in one
+ * branch, empty references, non-positive limits, or invalid ASCII charsets.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value is a valid `ClosureRule`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isClosureRule({ branches: [{ scopes: [{ name: 'in' }], definitions: [], references: [] }] }) // true
+ * ```
+ */
+export function isClosureRule(value: unknown): value is ClosureRule {
+	return holds(() => {
+		if (!isRecord(value)) return false
+		for (const key of Object.keys(value)) {
+			if (key !== 'selector' && key !== 'branches') return false
+		}
+		const hasSelector = value['selector'] !== undefined
+		if (hasSelector) {
+			const selector = value['selector']
+			if (!isArray(selector) || selector.length === 0) return false
+			for (const seg of selector) {
+				if (isString(seg)) {
+					if (seg.length === 0) return false
+				} else if (isNumber(seg)) {
+					if (!isNonNegativeInteger(seg) || !isSafeInteger(seg)) return false
+				} else if (isArray(seg) && (seg.length === 1 || seg.length === 2)) {
+					const from = seg[0]
+					const to = seg[1]
+					if (!isNonNegativeInteger(from) || !isSafeInteger(from)) return false
+					if (to !== undefined && (!isNonNegativeInteger(to) || !isSafeInteger(to) || to < from)) {
+						return false
+					}
+				} else {
+					return false
+				}
+			}
+		}
+		const branches = value['branches']
+		if (!isArray(branches) || branches.length === 0) return false
+		const seenValues = new Set<string>()
+		for (const branch of branches) {
+			if (!isRecord(branch)) return false
+			for (const key of Object.keys(branch)) {
+				if (key !== 'values' && key !== 'scopes' && key !== 'definitions' && key !== 'references') {
+					return false
+				}
+			}
+			const branchValues = branch['values']
+			if (hasSelector) {
+				if (!isArray(branchValues) || branchValues.length === 0) return false
+				for (const item of branchValues) {
+					if (!isString(item) || seenValues.has(item)) return false
+					seenValues.add(item)
+				}
+			} else if (branchValues !== undefined) {
+				return false
+			}
+			const scopes = branch['scopes']
+			const definitions = branch['definitions']
+			const references = branch['references']
+			if (!isArray(scopes) || !isArray(definitions) || !isArray(references)) return false
+			const scopeNames = new Set<string>()
+			for (const scope of scopes) {
+				if (!isRecord(scope)) return false
+				for (const key of Object.keys(scope)) {
+					if (key !== 'name' && key !== 'root') return false
+				}
+				const name = scope['name']
+				if (!isNonEmptyString(name) || scopeNames.has(name)) return false
+				scopeNames.add(name)
+				const root = scope['root']
+				if (root !== undefined) {
+					if (!isArray(root) || root.length === 0) return false
+					for (const seg of root) {
+						if (isString(seg)) {
+							if (seg.length === 0) return false
+						} else if (isNumber(seg)) {
+							if (!isNonNegativeInteger(seg) || !isSafeInteger(seg)) return false
+						} else if (isArray(seg) && (seg.length === 1 || seg.length === 2)) {
+							const from = seg[0]
+							const to = seg[1]
+							if (!isNonNegativeInteger(from) || !isSafeInteger(from)) return false
+							if (
+								to !== undefined &&
+								(!isNonNegativeInteger(to) || !isSafeInteger(to) || to < from)
+							) {
+								return false
+							}
+						} else {
+							return false
+						}
+					}
+				}
+			}
+			const fields: ClosureField[] = []
+			for (const def of definitions) {
+				if (!isRecord(def)) return false
+				for (const key of Object.keys(def)) {
+					if (
+						key !== 'scope' &&
+						key !== 'field' &&
+						key !== 'keyed' &&
+						key !== 'charset' &&
+						key !== 'limit' &&
+						key !== 'refused' &&
+						key !== 'distinct' &&
+						key !== 'required'
+					) {
+						return false
+					}
+				}
+				const scopeName = def['scope']
+				const field = def['field']
+				if (!isNonEmptyString(scopeName) || !scopeNames.has(scopeName)) return false
+				if (!isArray(field) || field.length === 0) return false
+				const typedField: Array<string | number | readonly [from: number, to?: number]> = []
+				for (const seg of field) {
+					if (isString(seg)) {
+						if (seg.length === 0) return false
+						typedField.push(seg)
+					} else if (isNumber(seg)) {
+						if (!isNonNegativeInteger(seg) || !isSafeInteger(seg)) return false
+						typedField.push(seg)
+					} else if (isArray(seg) && (seg.length === 1 || seg.length === 2)) {
+						const from = seg[0]
+						const to = seg[1]
+						if (!isNonNegativeInteger(from) || !isSafeInteger(from)) return false
+						if (
+							to !== undefined &&
+							(!isNonNegativeInteger(to) || !isSafeInteger(to) || to < from)
+						) {
+							return false
+						}
+						typedField.push(to === undefined ? [from] : [from, to])
+					} else {
+						return false
+					}
+				}
+				if (def['keyed'] !== undefined && !isBoolean(def['keyed'])) return false
+				if (def['required'] !== undefined && !isBoolean(def['required'])) return false
+				if (def['limit'] !== undefined && !isPositiveInteger(def['limit'])) return false
+				const charset = def['charset']
+				if (charset !== undefined) {
+					if (!isRecord(charset)) return false
+					for (const key of Object.keys(charset)) {
+						if (key !== 'head' && key !== 'tail') return false
+					}
+					const head = charset['head']
+					const tail = charset['tail']
+					if (!isNonEmptyString(head) || !isNonEmptyString(tail)) return false
+					for (const list of [head, tail]) {
+						for (let i = 0; i < list.length; i += 1) {
+							const code = list.charCodeAt(i)
+							if (code < 0x20 || code > 0x7e || code === 0x22 || code === 0x5c) return false
+						}
+					}
+				}
+				const refused = def['refused']
+				if (refused !== undefined && (!isArray(refused) || !refused.every(isString))) return false
+				const distinct = def['distinct']
+				if (distinct !== undefined) {
+					if (!isArray(distinct)) return false
+					for (const other of distinct) {
+						if (!isNonEmptyString(other) || !scopeNames.has(other)) return false
+					}
+				}
+				fields.push(typedField)
+			}
+			for (const ref of references) {
+				if (!isRecord(ref)) return false
+				for (const key of Object.keys(ref)) {
+					if (key !== 'field' && key !== 'scopes' && key !== 'literals' && key !== 'limit') {
+						return false
+					}
+				}
+				const field = ref['field']
+				const refScopes = ref['scopes']
+				const literals = ref['literals']
+				if (!isArray(field) || field.length === 0) return false
+				const typedField: Array<string | number | readonly [from: number, to?: number]> = []
+				for (const seg of field) {
+					if (isString(seg)) {
+						if (seg.length === 0) return false
+						typedField.push(seg)
+					} else if (isNumber(seg)) {
+						if (!isNonNegativeInteger(seg) || !isSafeInteger(seg)) return false
+						typedField.push(seg)
+					} else if (isArray(seg) && (seg.length === 1 || seg.length === 2)) {
+						const from = seg[0]
+						const to = seg[1]
+						if (!isNonNegativeInteger(from) || !isSafeInteger(from)) return false
+						if (
+							to !== undefined &&
+							(!isNonNegativeInteger(to) || !isSafeInteger(to) || to < from)
+						) {
+							return false
+						}
+						typedField.push(to === undefined ? [from] : [from, to])
+					} else {
+						return false
+					}
+				}
+				if (!isArray(refScopes)) return false
+				for (const refScope of refScopes) {
+					if (!isNonEmptyString(refScope) || !scopeNames.has(refScope)) return false
+				}
+				if (literals !== undefined && (!isArray(literals) || !literals.every(isString))) {
+					return false
+				}
+				if (refScopes.length === 0 && (literals === undefined || literals.length === 0)) {
+					return false
+				}
+				if (ref['limit'] !== undefined && !isPositiveInteger(ref['limit'])) return false
+				fields.push(typedField)
+			}
+			for (let i = 0; i < fields.length; i += 1) {
+				const left = fields[i]
+				if (left === undefined) continue
+				for (let j = i + 1; j < fields.length; j += 1) {
+					const right = fields[j]
+					if (right !== undefined && matchesClosureFieldOverlap(left, right)) return false
+				}
+			}
+		}
+		return true
+	})
+}
+
+/**
+ * Checks whether a value is a valid {@link ClosureMaskState}.
+ *
+ * @param value - The value to inspect
+ * @returns True if the value satisfies `ClosureMaskState`; false otherwise
+ *
+ * @example
+ * ```ts
+ * isClosureMaskState(null) // false
+ * ```
+ */
+export function isClosureMaskState(value: unknown): value is ClosureMaskState {
+	return holds(() => {
+		if (!isRecord(value)) return false
+		for (const key of Object.keys(value)) {
+			if (
+				key !== 'key' &&
+				key !== 'accepted' &&
+				key !== 'free' &&
+				key !== 'phase' &&
+				key !== 'inner' &&
+				key !== 'branch' &&
+				key !== 'frames' &&
+				key !== 'names' &&
+				key !== 'held'
+			) {
+				return false
+			}
+		}
+		const phase = value['phase']
+		const branch = value['branch']
+		const frames = value['frames']
+		const names = value['names']
+		const held = value['held']
+		const innerState = value['inner']
+		if (
+			!isString(value['key']) ||
+			!isBoolean(value['accepted']) ||
+			!isBoolean(value['free']) ||
+			(phase !== 'open' && phase !== 'idle' && phase !== 'spent') ||
+			!isRecord(innerState) ||
+			!isString(innerState['key']) ||
+			!isBoolean(innerState['accepted']) ||
+			!isBoolean(innerState['free']) ||
+			(branch !== undefined && (!isNonNegativeInteger(branch) || !isSafeInteger(branch))) ||
+			!isArray(frames) ||
+			!isRecord(names) ||
+			!isArray(held)
+		) {
+			return false
+		}
+		for (const frame of frames) {
+			if (!isRecord(frame)) return false
+			const fPhase = frame['phase']
+			if (fPhase === 'scalar') continue
+			if (fPhase === 'object') {
+				const stage = frame['stage']
+				if (
+					(stage !== 'open' &&
+						stage !== 'key' &&
+						stage !== 'colon' &&
+						stage !== 'value' &&
+						stage !== 'after') ||
+					!isNonNegativeInteger(frame['count']) ||
+					!isSafeInteger(frame['count']) ||
+					(frame['name'] !== undefined && !isString(frame['name']))
+				) {
+					return false
+				}
+				continue
+			}
+			if (fPhase === 'array') {
+				const stage = frame['stage']
+				if (
+					(stage !== 'open' && stage !== 'value' && stage !== 'after') ||
+					!isNonNegativeInteger(frame['count']) ||
+					!isSafeInteger(frame['count'])
+				) {
+					return false
+				}
+				continue
+			}
+			if (fPhase === 'string') {
+				const role = frame['role']
+				const esc = frame['escape']
+				const owed = frame['owed']
+				if (
+					(role !== 'plain' &&
+						role !== 'selector' &&
+						role !== 'definition' &&
+						role !== 'reference') ||
+					!isString(frame['text']) ||
+					!isNonNegativeInteger(esc) ||
+					esc > 5 ||
+					!isNonNegativeInteger(owed) ||
+					owed > 3 ||
+					(frame['index'] !== undefined &&
+						(!isNonNegativeInteger(frame['index']) || !isSafeInteger(frame['index'])))
+				) {
+					return false
+				}
+				continue
+			}
+			return false
+		}
+		for (const list of Object.values(names)) {
+			if (!isArray(list) || !list.every(isString)) return false
+		}
+		for (const pair of held) {
+			if (!isArray(pair) || pair.length !== 2 || !isString(pair[0]) || !isString(pair[1])) {
+				return false
+			}
+		}
+		return true
 	})
 }

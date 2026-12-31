@@ -6050,8 +6050,8 @@ export interface InferProviderOptions {
 	readonly trust?: boolean
 	/** Holds named LoRA adapters selectable per call through `InferProviderStreamOptions.adapter`. */
 	readonly adapters?: Readonly<Record<string, AdapterInterface>>
-	/** Holds provider-level mask settings applied across constrained calls. */
-	readonly mask?: { readonly compact?: boolean }
+	/** Holds provider-level mask settings applied across constrained and prose calls. */
+	readonly mask?: { readonly compact?: boolean; readonly prose?: boolean }
 }
 
 /**
@@ -6143,6 +6143,8 @@ export interface AdapterManagerInterface {
 export interface InferProviderStreamOptions extends ProviderStreamOptions {
 	/** Names one or more registered adapter keys on `InferProvider.adapters`; `[]` selects explicit unadapted base. */
 	readonly adapter?: string | readonly string[]
+	/** Supplies an optional JSON reference-closure rule composed over `options.schema`. */
+	readonly closure?: ClosureRule
 }
 
 /**
@@ -7766,6 +7768,222 @@ export interface MaskState {
 export interface SchemaMaskState extends MaskState {
 	/** Holds the deduplicated live pushdown threads in canonical key order. */
 	readonly threads: readonly MaskThread[]
+}
+
+/**
+ * Describes a JSON path segment list targeting an object property, array index, or index range inside
+ * a {@link ClosureRule}.
+ *
+ * @example
+ * ```ts
+ * const field: ClosureField = ['steps', [0], [2]]
+ * ```
+ */
+export type ClosureField = ReadonlyArray<string | number | readonly [from: number, to?: number]>
+
+/**
+ * Declares one identifier scope tracked by a {@link ClosureRule}, optionally cleared whenever the
+ * tracker exits a matching `root` container.
+ *
+ * @example
+ * ```ts
+ * const scope: ClosureScope = { name: 'steps', root: ['exports', [0]] }
+ * ```
+ */
+export interface ClosureScope {
+	/** Unique scope name within its branch. */
+	readonly name: string
+	/** Optional container path whose exit clears committed names in this scope. */
+	readonly root?: ClosureField
+}
+
+/**
+ * Declares one identifier definition site inside a {@link ClosureBranch}.
+ *
+ * @example
+ * ```ts
+ * const definition: ClosureDefinition = { scope: 'in', field: ['in'], keyed: true, limit: 24 }
+ * ```
+ */
+export interface ClosureDefinition {
+	/** Scope name that receives committed identifiers from this site. */
+	readonly scope: string
+	/** Field path matching the object container (`keyed: true`) or string value. */
+	readonly field: ClosureField
+	/** True when property keys of the object at `field` define names; false for string values. */
+	readonly keyed?: boolean
+	/** Explicit non-empty ASCII head and tail character lists allowed in defined names. */
+	readonly charset?: { readonly head: string; readonly tail: string }
+	/** Maximum length in Unicode code points for defined names. */
+	readonly limit?: number
+	/** Exact names forbidden at this definition site. */
+	readonly refused?: readonly string[]
+	/** Other scopes whose committed names may not collide with names defined here. */
+	readonly distinct?: readonly string[]
+	/** True when the holder container may not close while this site defined no names. */
+	readonly required?: boolean
+}
+
+/**
+ * Declares one identifier reference site inside a {@link ClosureBranch}.
+ *
+ * @example
+ * ```ts
+ * const reference: ClosureReference = { field: ['out'], scopes: ['steps'], limit: 16 }
+ * ```
+ */
+export interface ClosureReference {
+	/** Field path matching the string value referencing declared names. */
+	readonly field: ClosureField
+	/** Scope names whose committed identifiers form the admitted candidate set. */
+	readonly scopes: readonly string[]
+	/** Additional exact literal values admitted alongside `scopes`. */
+	readonly literals?: readonly string[]
+	/** Maximum candidate length in Unicode code points admitted at this site. */
+	readonly limit?: number
+}
+
+/**
+ * Declares one scope/definition/reference rule set selected by a {@link ClosureRule}.
+ *
+ * @example
+ * ```ts
+ * const branch: ClosureBranch = { scopes: [{ name: 'in' }], definitions: [], references: [] }
+ * ```
+ */
+export interface ClosureBranch {
+	/** Selector string values activating this branch; omitted when `selector` is absent. */
+	readonly values?: readonly string[]
+	/** Identifier scopes declared for this branch. */
+	readonly scopes: readonly ClosureScope[]
+	/** Definition sites active in this branch. */
+	readonly definitions: readonly ClosureDefinition[]
+	/** Reference sites active in this branch. */
+	readonly references: readonly ClosureReference[]
+}
+
+/**
+ * Declares branch-selectable identifier reference-closure rules enforced by `ClosureMask`.
+ *
+ * @example
+ * ```ts
+ * const rule: ClosureRule = { branches: [{ scopes: [{ name: 'in' }], definitions: [], references: [] }] }
+ * ```
+ */
+export interface ClosureRule {
+	/** Optional string field path selecting which branch activates once that string closes. */
+	readonly selector?: ClosureField
+	/** Rule branches evaluated for the JSON document. */
+	readonly branches: readonly ClosureBranch[]
+}
+
+/**
+ * Configures a `ClosureMask` wrapping an inner `MaskInterface` over a tokenizer and closure rule.
+ *
+ * @example
+ * ```ts
+ * const options: ClosureMaskOptions = { inner, tokenizer, rule }
+ * ```
+ */
+export interface ClosureMaskOptions<TInner extends MaskState = MaskState> {
+	/** Inner mask composed beneath closure enforcement (such as `SchemaMask`). */
+	readonly inner: MaskInterface<TInner>
+	/** Tokenizer supplying UTF-8 byte pieces and end-of-generation token ids. */
+	readonly tokenizer: TokenizerInterface
+	/** Declarative closure rule compiled at construction. */
+	readonly rule: ClosureRule
+	/** Optional vocabulary size bound; defaults to the logits length observed on the first mask call. */
+	readonly vocabulary?: number
+}
+
+/**
+ * Carries an immutable closure-mask decoding state produced by `ClosureMask.clear` and
+ * `ClosureMask.advance`.
+ *
+ * @example
+ * ```ts
+ * const state = mask.clear()
+ * state.phase // 'open'
+ * ```
+ */
+export interface ClosureMaskState<TInner extends MaskState = MaskState> extends MaskState {
+	/** Active tracker phase: `open` (enforced), `idle` (unmatched branch), or `spent` (backstop). */
+	readonly phase: 'open' | 'idle' | 'spent'
+	/** Inner mask state paired with this closure state. */
+	readonly inner: TInner
+	/** Zero-based active branch index once selected. */
+	readonly branch?: number
+	/** Active JSON container and scalar lexer frame stack. */
+	readonly frames: ReadonlyArray<
+		| {
+				readonly phase: 'object'
+				readonly stage: 'open' | 'key' | 'colon' | 'value' | 'after'
+				readonly name?: string
+				readonly count: number
+		  }
+		| {
+				readonly phase: 'array'
+				readonly stage: 'open' | 'value' | 'after'
+				readonly count: number
+		  }
+		| {
+				readonly phase: 'string'
+				readonly role: 'plain' | 'selector' | 'definition' | 'reference'
+				readonly index?: number
+				readonly text: string
+				readonly escape: 0 | 1 | 2 | 3 | 4 | 5
+				readonly owed: number
+		  }
+		| { readonly phase: 'scalar' }
+	>
+	/** Committed identifier lists keyed by declared scope name. */
+	readonly names: Readonly<Record<string, readonly string[]>>
+	/** Staged `[scope, name]` pairs awaiting close of their enclosing range element. */
+	readonly held: ReadonlyArray<readonly [scope: string, name: string]>
+}
+
+/**
+ * Enforces dynamic identifier definition/reference closure on top of an inner `MaskInterface`.
+ *
+ * @example
+ * ```ts
+ * const mask = createClosureMask({ inner, tokenizer, rule })
+ * const state = mask.clear()
+ * mask.accepts(state) // false
+ * ```
+ */
+export interface ClosureMaskInterface<TInner extends MaskState = MaskState> extends MaskInterface<
+	ClosureMaskState<TInner>
+> {
+	/** Inner mask wrapped by this closure mask. */
+	readonly inner: MaskInterface<TInner>
+	/** Declarative closure rule enforced by this mask. */
+	readonly rule: ClosureRule
+	/**
+	 * Checks whether `state` represents a complete valid document with no held names or unsatisfied
+	 * required definitions.
+	 *
+	 * @param state - The closure mask state to inspect
+	 * @returns True when end-of-generation is admitted; false otherwise
+	 */
+	accepts(state: ClosureMaskState<TInner>): boolean
+	/**
+	 * Returns the longest prefix of `inner.force(state.inner)` admitted by closure transitions, or
+	 * undefined when none is admitted.
+	 *
+	 * @param state - The current closure mask state
+	 * @returns Admitted forced token ids, or undefined
+	 */
+	force(state: ClosureMaskState<TInner>): readonly number[] | undefined
+	/**
+	 * Returns a packed allowed-token bitset of `Math.ceil(vocabulary / 32)` 32-bit words for `state`,
+	 * or delegates straight to `inner.bitset` when `phase` is `'idle'`.
+	 *
+	 * @param state - The current closure mask state
+	 * @param vocabulary - The model's vocabulary size
+	 * @returns Packed allowed-token bitset, or undefined when `idle` and `inner.bitset` returns undefined
+	 */
+	bitset(state: ClosureMaskState<TInner>, vocabulary: number): Uint32Array | undefined
 }
 
 /**

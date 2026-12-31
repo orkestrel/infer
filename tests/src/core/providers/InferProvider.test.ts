@@ -9,6 +9,7 @@ import {
 	ADAPTER_SUM_LIMIT,
 	Backbone,
 	BackbonePool,
+	ClosureMask,
 	KernelForward,
 	Tokenizer,
 	TOKEN_TYPES,
@@ -31,6 +32,7 @@ import {
 	INFER_PROVIDER_NAME,
 	InferProvider,
 	MemorySource,
+	ProseMask,
 	Qwen35Format,
 	SchemaMask,
 	SerialExecutor,
@@ -40,6 +42,7 @@ import type { ImageErrorCode } from '@orkestrel/image'
 import type {
 	AdaptCommand,
 	AdapterInterface,
+	ClosureRule,
 	EvictCommand,
 	InferErrorCode,
 	InferProviderOptions,
@@ -83,6 +86,7 @@ import {
 	createScriptedBackbone,
 	createScriptedMaskForward,
 	createSelectionForward,
+	createSharedGateBackbone,
 	createThinkBackbone,
 	createThinklessTokenizer,
 	createTrackedTokenizer,
@@ -4569,5 +4573,313 @@ describe('InferProvider measure', () => {
 				Reflect.construct(InferProvider, [{ backbone, template: 'hi', mask: { compact: 'yes' } }]),
 			),
 		).toMatchObject({ code: 'ARGUMENT', context: { field: 'mask.compact' } })
+		expect(
+			() => new InferProvider({ backbone, template: 'hi', mask: { prose: true } }),
+		).not.toThrow()
+		expect(
+			captureError(() =>
+				Reflect.construct(InferProvider, [{ backbone, template: 'hi', mask: { prose: 'yes' } }]),
+			),
+		).toMatchObject({ code: 'ARGUMENT', context: { field: 'mask.prose' } })
+	})
+
+	it('validates options.closure, composes ClosureMask(SchemaMask) and SpanMask, and gates ProseMask to tool-free unschematized turns', async () => {
+		const options = await createBackboneOptions(THINK_CHAT, 128)
+		const baseBackbone = new Backbone(options)
+		onTestFinished(() => baseBackbone.destroy())
+		const replay = createReplayBackbone(baseBackbone, '{}')
+		const messages: readonly Message[] = [{ id: 'm1', role: 'user', content: 'hi' }]
+		const schema = {
+			type: 'object',
+			properties: {
+				in: { type: 'object', additionalProperties: { type: 'string' } },
+				out: { type: 'string' },
+			},
+			required: ['in', 'out'],
+			additionalProperties: false,
+		} as const
+		const closureA: ClosureRule = {
+			branches: [
+				{
+					scopes: [{ name: 'in' }],
+					definitions: [{ scope: 'in', field: ['in'], keyed: true }],
+					references: [{ field: ['out'], scopes: ['in'] }],
+				},
+			],
+		}
+		const closureB: ClosureRule = {
+			branches: [
+				{
+					scopes: [{ name: 'in' }],
+					definitions: [{ scope: 'in', field: ['in'], keyed: true, required: true }],
+					references: [{ field: ['out'], scopes: ['in'] }],
+				},
+			],
+		}
+		const provider = new InferProvider({
+			backbone: replay.backbone,
+			format: createQwen35Format(),
+			mask: { prose: true },
+		})
+
+		// closure without schema is refused in both measure and stream.
+		expect(
+			captureError(() => provider.measure(messages, undefined, { closure: closureA })),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { field: 'closure' },
+		})
+		await expect(
+			provider.generate(messages, SIGNAL, undefined, { closure: closureA }),
+		).rejects.toMatchObject({
+			code: 'ARGUMENT',
+			context: { field: 'closure' },
+		})
+
+		// Invalid closure beside schema is refused in both measure and stream.
+		const badClosure = { branches: [] }
+		expect(
+			captureError(() =>
+				Reflect.apply(provider.measure, provider, [
+					messages,
+					undefined,
+					{ schema, closure: badClosure },
+				]),
+			),
+		).toMatchObject({
+			code: 'ARGUMENT',
+			context: { field: 'closure' },
+		})
+		await expect(
+			Reflect.apply(provider.generate, provider, [
+				messages,
+				SIGNAL,
+				undefined,
+				{ schema, closure: badClosure },
+			]),
+		).rejects.toMatchObject({
+			code: 'ARGUMENT',
+			context: { field: 'closure' },
+		})
+
+		// schema + closure composes ClosureMask(SchemaMask) and caches distinct rules separately.
+		await provider.generate(messages, SIGNAL, undefined, { schema, think: false })
+		const plainSchemaMask = replay.generations.calls.at(-1)?.[1]?.mask
+		expect(plainSchemaMask).toBeInstanceOf(SchemaMask)
+
+		await provider.generate(messages, SIGNAL, undefined, {
+			schema,
+			think: false,
+			closure: closureA,
+		})
+		const closedMaskA1 = replay.generations.calls.at(-1)?.[1]?.mask
+		expect(closedMaskA1).toBeInstanceOf(ClosureMask)
+		expect(closedMaskA1 instanceof ClosureMask && closedMaskA1.inner === plainSchemaMask).toBe(true)
+
+		await provider.generate(messages, SIGNAL, undefined, {
+			schema,
+			think: false,
+			closure: closureA,
+		})
+		const closedMaskA2 = replay.generations.calls.at(-1)?.[1]?.mask
+		expect(closedMaskA2).toBe(closedMaskA1)
+
+		await provider.generate(messages, SIGNAL, undefined, {
+			schema,
+			think: false,
+			closure: closureB,
+		})
+		const closedMaskB = replay.generations.calls.at(-1)?.[1]?.mask
+		expect(closedMaskB).toBeInstanceOf(ClosureMask)
+		expect(closedMaskB).not.toBe(closedMaskA1)
+
+		// think: true wraps ClosureMask(SchemaMask) inside SpanMask.
+		await provider.generate(messages, SIGNAL, undefined, { schema, think: true, closure: closureA })
+		const spannedClosure = replay.generations.calls.at(-1)?.[1]?.mask
+		expect(spannedClosure).toBeInstanceOf(SpanMask)
+		expect(spannedClosure instanceof SpanMask && spannedClosure.inner === closedMaskA1).toBe(true)
+
+		// mask.prose applies ProseMask only when no schema and no tools are present.
+		await provider.generate(messages, SIGNAL, undefined, { think: false })
+		expect(replay.generations.calls.at(-1)?.[1]?.mask).toBeInstanceOf(ProseMask)
+
+		// think: true on an open-think format gates ProseMask behind SpanMask rather than masking <think>.
+		await provider.generate(messages, SIGNAL, undefined, { think: true })
+		const spannedProse = replay.generations.calls.at(-1)?.[1]?.mask
+		expect(spannedProse).toBeInstanceOf(SpanMask)
+		expect(spannedProse instanceof SpanMask && spannedProse.inner instanceof ProseMask).toBe(true)
+
+		// Advertised tools suppress ProseMask.
+		const toolDef: ProviderRequest['tools'] = [
+			{
+				name: 'ping',
+				description: 'Ping',
+				parameters: { type: 'object', properties: {}, required: [], additionalProperties: false },
+			},
+		]
+		await provider.generate(messages, SIGNAL, toolDef, { think: false })
+		expect(replay.generations.calls.at(-1)?.[1]?.mask).toBeUndefined()
+	})
+
+	it('coordinates sibling InferProvider instances over one shared backbone gate without adapter leakage or deadlocks', async () => {
+		const options = await createBackboneOptions(CHAT, 32)
+		const backbone = new Backbone(options)
+		onTestFinished(() => backbone.destroy())
+		const adapterReason = new Adapter({
+			digest: '1'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 3)],
+		})
+		const adapterFoo = new Adapter({
+			digest: '2'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 5)],
+		})
+		const adapterFooNext = new Adapter({
+			digest: '3'.repeat(64),
+			family: 'llama',
+			alpha: 4,
+			base: options.digest,
+			pairs: [buildAdapterPair(TINY_ARCHITECTURE, 0, 'attn_q', 2, 4, 11)],
+		})
+
+		const { backbone: wrapped, adaptCalls, gates } = createSharedGateBackbone(backbone, 16)
+
+		const siblingA = createInferProvider({
+			backbone: wrapped,
+			adapters: { reason: adapterReason, foo: adapterFoo },
+			limit: 4,
+		})
+		const siblingB = createInferProvider({
+			backbone: wrapped,
+			adapters: { foo: adapterFoo },
+			limit: 4,
+		})
+		const messages: readonly Message[] = [{ id: 'm1', role: 'user', content: 'hi' }]
+
+		// 1. A streams with 'reason' while B starts with []: no adapt until A returns.
+		const genA = siblingA.stream(messages, AbortSignal.timeout(5_000), undefined, {
+			adapter: 'reason',
+		})
+		const firstStepA = genA.next()
+		await gates[0]?.started.promise
+		const adaptCountWhileA = adaptCalls.length
+		const promiseB = siblingB.generate(messages, AbortSignal.timeout(5_000), undefined, {
+			adapter: [],
+		})
+		await Promise.resolve()
+		await Promise.resolve()
+		expect(adaptCalls.length).toBe(adaptCountWhileA)
+		gates[0]?.release.resolve()
+		await firstStepA
+		for await (const delta of genA) {
+			void delta
+		}
+		await gates[1]?.started.promise
+		expect(adaptCalls.at(-1)).toBeUndefined()
+		gates[1]?.release.resolve()
+		const resB1 = await promiseB
+		expect(resB1.adapter).toBeUndefined()
+
+		// 2. After A completes 'reason', B calling with undefined is served unadapted (not 'reason').
+		const genA2 = siblingA.generate(messages, AbortSignal.timeout(5_000), undefined, {
+			adapter: 'reason',
+		})
+		await gates[2]?.started.promise
+		gates[2]?.release.resolve()
+		expect((await genA2).adapter).toBe('reason')
+		const genB2 = siblingB.generate(messages, AbortSignal.timeout(5_000))
+		await gates[3]?.started.promise
+		expect(wrapped.adapter).toBeUndefined()
+		gates[3]?.release.resolve()
+		expect((await genB2).adapter).toBeUndefined()
+
+		// 3. After A.adapt(foo): B default serves foo, B [] serves base, A default restores foo.
+		await siblingA.adapt(adapterFoo)
+		const genB3 = siblingB.generate(messages, AbortSignal.timeout(5_000))
+		await gates[4]?.started.promise
+		expect(wrapped.adapter?.digest).toBe(adapterFoo.digest)
+		gates[4]?.release.resolve()
+		expect((await genB3).adapter).toBe('foo')
+
+		const genB3Base = siblingB.generate(messages, AbortSignal.timeout(5_000), undefined, {
+			adapter: [],
+		})
+		await gates[5]?.started.promise
+		expect(wrapped.adapter).toBeUndefined()
+		gates[5]?.release.resolve()
+		expect((await genB3Base).adapter).toBeUndefined()
+
+		const genA3 = siblingA.generate(messages, AbortSignal.timeout(5_000))
+		await gates[6]?.started.promise
+		expect(wrapped.adapter?.digest).toBe(adapterFoo.digest)
+		gates[6]?.release.resolve()
+		expect((await genA3).adapter).toBe('foo')
+
+		// Reset default to base before concurrency test.
+		await siblingA.adapt(undefined)
+
+		// 4. Both siblings on [] are admitted concurrently (both reach generate before either releases).
+		const concA = siblingA.generate(messages, AbortSignal.timeout(5_000), undefined, {
+			adapter: [],
+		})
+		const concB = siblingB.generate(messages, AbortSignal.timeout(5_000), undefined, {
+			adapter: [],
+		})
+		await Promise.all([gates[7]?.started.promise, gates[8]?.started.promise])
+		gates[7]?.release.resolve()
+		gates[8]?.release.resolve()
+		await Promise.all([concA, concB])
+
+		// 5. Aborting a queued waiter on B does not strand the queue.
+		const holdA = siblingA.generate(messages, AbortSignal.timeout(5_000), undefined, {
+			adapter: 'reason',
+		})
+		await gates[9]?.started.promise
+		const abortB = new AbortController()
+		const queuedAbort = siblingB.generate(messages, abortB.signal, undefined, { adapter: [] })
+		abortB.abort()
+		expect(isProviderAbortError(await queuedAbort.catch((error: unknown) => error))).toBe(true)
+		gates[9]?.release.resolve()
+		await holdA
+		const followUp = siblingB.generate(messages, AbortSignal.timeout(5_000))
+		await gates[10]?.started.promise
+		gates[10]?.release.resolve()
+		expect((await followUp).adapter).toBeUndefined()
+
+		// 6. Registry mutation on A does not break B's label, and mutating B re-resolves B's queued label on B's registry.
+		const holdA2 = siblingA.generate(messages, AbortSignal.timeout(5_000), undefined, {
+			adapter: 'reason',
+		})
+		await gates[11]?.started.promise
+		const queuedB = siblingB.generate(messages, AbortSignal.timeout(5_000), undefined, {
+			adapter: 'foo',
+		})
+		siblingA.adapters.replace('foo', adapterFooNext)
+		gates[11]?.release.resolve()
+		await holdA2
+		await gates[12]?.started.promise
+		expect(wrapped.adapter?.digest).toBe(adapterFoo.digest)
+		gates[12]?.release.resolve()
+		expect((await queuedB).adapter).toBe('foo')
+
+		const holdA3 = siblingA.generate(messages, AbortSignal.timeout(5_000), undefined, {
+			adapter: 'reason',
+		})
+		await gates[13]?.started.promise
+		const queuedB2 = siblingB.generate(messages, AbortSignal.timeout(5_000), undefined, {
+			adapter: 'foo',
+		})
+		siblingB.adapters.replace('foo', adapterFooNext)
+		gates[13]?.release.resolve()
+		await holdA3
+		await gates[14]?.started.promise
+		expect(wrapped.adapter?.digest).toBe(adapterFooNext.digest)
+		gates[14]?.release.resolve()
+		expect((await queuedB2).adapter).toBe('foo')
 	})
 })

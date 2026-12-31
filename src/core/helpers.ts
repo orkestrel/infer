@@ -67,6 +67,8 @@ import type {
 	PackedCacheWire,
 	ChatFormatResult,
 	ChatTemplateRenderOptions,
+	ClosureField,
+	ClosureMaskState,
 	DeviceReading,
 	DraftCountInput,
 	DraftRound,
@@ -51041,4 +51043,191 @@ export function renderInferEmbedRevision(backbone: BackboneInterface, depth: num
 			: ''
 	const patchPart = patch !== undefined ? `:patch=${patch.digest}` : ''
 	return `v1:base=${backbone.digest}:depth=${String(depth)}:strict=${String(backbone.strict)}${adapterPart}${patchPart}`
+}
+
+/**
+ * Checks whether an array index falls inside a `[from, to?]` closure path range segment.
+ *
+ * @param range - Closed lower bound and optional inclusive upper bound
+ * @param index - Zero-based array index
+ * @returns True when `index` matches `range`; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesClosureRange([0], 3) // true
+ * ```
+ */
+export function matchesClosureRange(
+	range: readonly [from: number, to?: number],
+	index: number,
+): boolean {
+	return index >= range[0] && (range[1] === undefined || index <= range[1])
+}
+
+/**
+ * Checks whether two {@link ClosureField} patterns can match the same JSON position.
+ *
+ * @param left - First field pattern
+ * @param right - Second field pattern
+ * @returns True when some concrete JSON path matches both or one prefixes the other
+ *
+ * @example
+ * ```ts
+ * matchesClosureFieldOverlap(['steps', [0], 0], ['steps', [0], [2]]) // false
+ * ```
+ */
+export function matchesClosureFieldOverlap(left: ClosureField, right: ClosureField): boolean {
+	const limit = Math.min(left.length, right.length)
+	for (let i = 0; i < limit; i += 1) {
+		const a = left[i]
+		const b = right[i]
+		if (a === undefined || b === undefined) return false
+		if (typeof a === 'string' && typeof b === 'string') {
+			if (a !== b) return false
+			continue
+		}
+		if (typeof a === 'number' && typeof b === 'number') {
+			if (a !== b) return false
+			continue
+		}
+		if (typeof a === 'number' && typeof b !== 'string' && typeof b !== 'number') {
+			if (!matchesClosureRange(b, a)) return false
+			continue
+		}
+		if (typeof b === 'number' && typeof a !== 'string' && typeof a !== 'number') {
+			if (!matchesClosureRange(a, b)) return false
+			continue
+		}
+		if (
+			typeof a !== 'string' &&
+			typeof a !== 'number' &&
+			typeof b !== 'string' &&
+			typeof b !== 'number'
+		) {
+			const low = Math.max(a[0], b[0])
+			const high = Math.min(a[1] ?? Number.POSITIVE_INFINITY, b[1] ?? Number.POSITIVE_INFINITY)
+			if (low > high) return false
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+/**
+ * Extracts the concrete JSON key/index path represented by a {@link ClosureMaskState} frame stack.
+ *
+ * @param frames - Active lexer frame stack
+ * @returns Concrete object property names and array element indices from root to innermost frame
+ *
+ * @example
+ * ```ts
+ * parseClosurePath([]) // []
+ * ```
+ */
+export function parseClosurePath(
+	frames: ClosureMaskState['frames'],
+): ReadonlyArray<string | number> {
+	const path: Array<string | number> = []
+	for (let i = 0; i < frames.length; i += 1) {
+		const frame = frames[i]
+		if (frame === undefined) continue
+		if (frame.phase === 'object' && frame.stage === 'value' && frame.name !== undefined) {
+			path.push(frame.name)
+		} else if (frame.phase === 'array' && (frame.stage === 'open' || frame.stage === 'value')) {
+			path.push(frame.count)
+		}
+	}
+	return path
+}
+
+/**
+ * Checks whether a concrete JSON path matches a {@link ClosureField} pattern exactly.
+ *
+ * @param pattern - Declared closure field pattern
+ * @param path - Concrete JSON path segments
+ * @returns True when lengths match and every segment matches; false otherwise
+ *
+ * @example
+ * ```ts
+ * matchesClosurePath(['steps', [0], 0], ['steps', 1, 0]) // true
+ * ```
+ */
+export function matchesClosurePath(
+	pattern: ClosureField,
+	path: ReadonlyArray<string | number>,
+): boolean {
+	if (pattern.length !== path.length) return false
+	for (let i = 0; i < pattern.length; i += 1) {
+		const seg = pattern[i]
+		const entry = path[i]
+		if (seg === undefined || entry === undefined) return false
+		if (typeof seg === 'string') {
+			if (typeof entry !== 'string' || seg !== entry) return false
+		} else if (typeof seg === 'number') {
+			if (typeof entry !== 'number' || seg !== entry) return false
+		} else if (typeof entry !== 'number' || !matchesClosureRange(seg, entry)) {
+			return false
+		}
+	}
+	return true
+}
+
+/**
+ * Checks whether a concrete JSON path is a strict prefix of a {@link ClosureField} pattern.
+ *
+ * @param pattern - Declared closure field pattern
+ * @param path - Concrete JSON path segments
+ * @returns True when `path` is shorter than `pattern` and every segment in `path` matches
+ *
+ * @example
+ * ```ts
+ * matchesClosurePrefix(['steps', [0], 0], ['steps', 0]) // true
+ * ```
+ */
+export function matchesClosurePrefix(
+	pattern: ClosureField,
+	path: ReadonlyArray<string | number>,
+): boolean {
+	if (path.length >= pattern.length) return false
+	for (let i = 0; i < path.length; i += 1) {
+		const seg = pattern[i]
+		const entry = path[i]
+		if (seg === undefined || entry === undefined) return false
+		if (typeof seg === 'string') {
+			if (typeof entry !== 'string' || seg !== entry) return false
+		} else if (typeof seg === 'number') {
+			if (typeof entry !== 'number' || seg !== entry) return false
+		} else if (typeof entry !== 'number' || !matchesClosureRange(seg, entry)) {
+			return false
+		}
+	}
+	return true
+}
+
+/**
+ * Renders the canonical immutable cache key for a {@link ClosureMaskState}.
+ *
+ * @param phase - Active closure phase
+ * @param innerKey - Canonical key from the wrapped inner mask state
+ * @param branch - Active branch index when selected
+ * @param frames - Active lexer frame stack
+ * @param names - Committed scope name lists
+ * @param held - Staged `[scope, name]` pairs awaiting container close
+ * @returns Deterministic string key capturing every state axis
+ *
+ * @example
+ * ```ts
+ * renderClosureStateKey('open', '0', undefined, [], {}, [])
+ * ```
+ */
+export function renderClosureStateKey(
+	phase: ClosureMaskState['phase'],
+	innerKey: string,
+	branch: number | undefined,
+	frames: ClosureMaskState['frames'],
+	names: ClosureMaskState['names'],
+	held: ClosureMaskState['held'],
+): string {
+	return `${phase}|${innerKey}|${branch === undefined ? '-' : String(branch)}|${JSON.stringify(frames)}|${JSON.stringify(names)}|${JSON.stringify(held)}`
 }
