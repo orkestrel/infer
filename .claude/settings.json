@@ -1023,11 +1023,6 @@
 					},
 					{
 						"type": "command",
-						"command": "if [ \"${CLAUDE_CODE_REMOTE:-}\" = \"true\" ]; then \"$CLAUDE_PROJECT_DIR\"/scripts/ollama.sh; fi",
-						"timeout": 600
-					},
-					{
-						"type": "command",
 						"command": "if [ \"${CLAUDE_CODE_REMOTE:-}\" = \"true\" ]; then \"$CLAUDE_PROJECT_DIR\"/scripts/antigravity.sh; fi",
 						"timeout": 300
 					},
