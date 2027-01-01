@@ -299,13 +299,11 @@ describe('ChatTemplate', () => {
 			expect(noFlags).toBe('[user]Ping<gen:think>')
 		})
 
-		it('records the @orkestrel/template@0.0.18 non-finite float literal limit on 1e400', () => {
-			// `@orkestrel/template@0.0.18` decodes `1e400` through `decodeTemplateNumber` to `Infinity`,
-			// while `isTemplateExpression` rejects non-finite numeric literals during `evaluate()`,
-			// raising `TemplateError('INVALID')` until `@orkestrel/template@0.0.19` aligns both.
-			const overflow = new ChatTemplate({ source: '{{ 1e400 }}' })
-			const error = captureError(() => overflow.render([]))
-			expect(isInferError(error) && error.code).toBe('ARGUMENT')
+		it('renders overflow float literals to Python inf/-inf under @orkestrel/template@0.0.32+', () => {
+			const positive = new ChatTemplate({ source: '{{ 1e400 }}' })
+			expect(positive.render([])).toBe('inf')
+			const negative = new ChatTemplate({ source: '{{ -1e400 }}' })
+			expect(negative.render([])).toBe('-inf')
 		})
 
 		it('fails closed with ARGUMENT when untrusted inputs carry configured specials unless trust is true', () => {
