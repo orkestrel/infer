@@ -87,19 +87,19 @@
 		"test:tree": "vitest run --config vite.config.ts --no-cache --project tree"
 	},
 	"dependencies": {
-		"@orkestrel/agent": "^0.0.70",
+		"@orkestrel/agent": "^0.0.71",
 		"@orkestrel/codec": "^0.0.22",
 		"@orkestrel/contract": "^0.0.34",
 		"@orkestrel/emitter": "^0.0.26",
 		"@orkestrel/image": "^0.0.9",
 		"@orkestrel/indexeddb": "^0.0.29",
-		"@orkestrel/pdf": "^0.0.19",
+		"@orkestrel/pdf": "^0.0.20",
 		"@orkestrel/pool": "^0.0.31",
-		"@orkestrel/reason": "^0.0.36",
+		"@orkestrel/reason": "^0.0.37",
 		"@orkestrel/server": "^0.0.40",
-		"@orkestrel/template": "^0.0.31",
+		"@orkestrel/template": "^0.0.32",
 		"@orkestrel/timeout": "^0.0.27",
-		"@orkestrel/vector": "^0.0.1",
+		"@orkestrel/vector": "^0.0.2",
 		"@orkestrel/wgsl": "^0.0.16"
 	},
 	"devDependencies": {
@@ -108,7 +108,7 @@
 		"@orkestrel/guide": "^0.0.47",
 		"@orkestrel/probe": "^0.0.43",
 		"@orkestrel/process": "^0.0.30",
-		"@orkestrel/scaffold": "^0.0.183",
+		"@orkestrel/scaffold": "^0.0.184",
 		"@orkestrel/test": "^0.0.72",
 		"@types/node": "^26.6.12",
 		"@vitest/browser-playwright": "^5.1.2",
