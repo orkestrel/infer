@@ -607,6 +607,16 @@ export class InferProvider implements InferProviderInterface {
 		options?: InferProviderStreamOptions,
 	): AsyncGenerator<ProviderDelta, InferProviderResult> {
 		if (signal.aborted) throw new ProviderAbortError({ content: '' })
+		const samplerOverride = options?.sampler
+		if (samplerOverride !== undefined) {
+			if (!isRecord(samplerOverride)) {
+				throw new InferError('Infer provider received invalid sampler options.', {
+					code: 'ARGUMENT',
+					context: { sampler: samplerOverride },
+				})
+			}
+			checkSamplerOptions(samplerOverride)
+		}
 		const requestedInput = options?.adapter
 		const requested = this.#resolveRequestedAdapter(requestedInput)
 		const format = this.#format
@@ -702,7 +712,11 @@ export class InferProvider implements InferProviderInterface {
 			const generation = this.#backbone.generate(
 				prompt,
 				{
-					sampler: new Sampler(this.#sampler),
+					sampler: new Sampler(
+						samplerOverride === undefined
+							? this.#sampler
+							: { ...this.#sampler, ...pickDefined(samplerOverride) },
+					),
 					...(mask === undefined ? {} : { mask }),
 					...(this.#limit === undefined ? {} : { limit: this.#limit }),
 					...(slot === undefined ? {} : { slot }),

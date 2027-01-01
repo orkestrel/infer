@@ -48,6 +48,7 @@ import type {
 	InferProviderOptions,
 	InferProviderStreamOptions,
 	MaskInterface,
+	SamplerOptions,
 	TokenizerInterface,
 } from '@src/core'
 import {
@@ -426,6 +427,83 @@ describe('InferProvider', () => {
 				limit: 4,
 			}).generate(PROVIDER_MESSAGES, SIGNAL),
 		).not.toStrictEqual(first)
+	})
+
+	it('merges per-call sampler overrides without discarding omitted keys, leaves constructed defaults intact, and rejects invalid overrides', async () => {
+		const inner = await createBackbone(new MemorySource(CHAT), {
+			executor: new SerialExecutor(),
+			strict: true,
+			limit: 32,
+		})
+		onTestFinished(() => inner.destroy())
+		const recorded = createRecorder<readonly [SamplerOptions | undefined]>()
+		const provider = new InferProvider({
+			backbone: {
+				architecture: inner.architecture,
+				digest: inner.digest,
+				tokenizer: inner.tokenizer,
+				strict: inner.strict,
+				limit: inner.limit,
+				embed: (tokens, depth, signal) => inner.embed(tokens, depth, signal),
+				predict: (sequence, signal) => inner.predict(sequence, signal),
+				generate: (sequence, options, signal) => {
+					recorded.handler(options?.sampler?.options)
+					return inner.generate(sequence, options, signal)
+				},
+				destroy: () => inner.destroy(),
+			},
+			sampler: {
+				seed: 7,
+				temperature: 0.8,
+				topK: 40,
+				topP: 0.9,
+				repeat: 1.05,
+				presence: 0.2,
+				frequency: 0.3,
+			},
+			limit: 4,
+		})
+		const overridden = await provider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, {
+			sampler: { repeat: 1, presence: 0, frequency: 0 },
+		})
+		const reference = await new InferProvider({
+			backbone: inner,
+			sampler: {
+				seed: 7,
+				temperature: 0.8,
+				topK: 40,
+				topP: 0.9,
+				repeat: 1,
+				presence: 0,
+				frequency: 0,
+			},
+			limit: 4,
+		}).generate(PROVIDER_MESSAGES, SIGNAL)
+		expect(overridden).toStrictEqual(reference)
+		expect(recorded.calls[0]?.[0]).toMatchObject({
+			seed: 7,
+			temperature: 0.8,
+			topK: 40,
+			topP: 0.9,
+			repeat: 1,
+			presence: 0,
+			frequency: 0,
+		})
+		await provider.generate(PROVIDER_MESSAGES, SIGNAL)
+		expect(recorded.calls[1]?.[0]).toMatchObject({
+			seed: 7,
+			temperature: 0.8,
+			topK: 40,
+			topP: 0.9,
+			repeat: 1.05,
+			presence: 0.2,
+			frequency: 0.3,
+		})
+		await expect(
+			provider.generate(PROVIDER_MESSAGES, SIGNAL, undefined, {
+				sampler: { temperature: -1, repeat: -1 },
+			}),
+		).rejects.toMatchObject({ code: 'ARGUMENT', context: { temperature: -1, repeat: -1 } })
 	})
 
 	it('names its model by the base digest, takes its id and name from its options, and defaults them', async () => {

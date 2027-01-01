@@ -6145,6 +6145,8 @@ export interface InferProviderStreamOptions extends ProviderStreamOptions {
 	readonly adapter?: string | readonly string[]
 	/** Supplies an optional JSON reference-closure rule composed over `options.schema`. */
 	readonly closure?: ClosureRule
+	/** Overrides constructed sampler fields per call without discarding omitted keys. */
+	readonly sampler?: SamplerOptions
 }
 
 /**
