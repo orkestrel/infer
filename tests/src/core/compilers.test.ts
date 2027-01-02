@@ -1609,4 +1609,68 @@ describe('compileSchemaGrammar', () => {
 			),
 		).toMatchObject({ code: 'ARGUMENT' })
 	})
+
+	it('distributes whole-node type arrays without admitting null across enum or const', () => {
+		const enumGrammar = compileSchemaGrammar({ type: ['string', 'null'], enum: ['a', 'b'] })
+		expect(enumGrammar.nodes[enumGrammar.root]).toMatchObject({
+			form: 'enum',
+			values: [new TextEncoder().encode('"a"'), new TextEncoder().encode('"b"')],
+		})
+		const constGrammar = compileSchemaGrammar({ type: ['string', 'null'], const: 'a' })
+		expect(constGrammar.nodes[constGrammar.root]).toMatchObject({
+			form: 'literal',
+			bytes: new TextEncoder().encode('"a"'),
+		})
+		const nullEnum = compileSchemaGrammar({ type: ['string', 'null'], enum: [null] })
+		expect(nullEnum.nodes[nullEnum.root]).toMatchObject({
+			form: 'literal',
+			bytes: new TextEncoder().encode('null'),
+		})
+		const deduped = compileSchemaGrammar({ type: ['string', 'string'] })
+		expect(deduped.nodes[deduped.root]?.form).toBe('string')
+		const stringOrObject = compileSchemaGrammar({
+			type: ['string', 'object'],
+			required: ['a'],
+			maxProperties: 0,
+		})
+		expect(stringOrObject.nodes[stringOrObject.root]?.form).toBe('string')
+		const arrayOrNull = compileSchemaGrammar({
+			type: ['array', 'null'],
+			items: { type: 'string', maxLength: 3 },
+			maxItems: 2,
+			uniqueItems: true,
+		})
+		expect(arrayOrNull.nodes[arrayOrNull.root]?.form).toBe('union')
+		const arrayOrObjectError = captureError(() =>
+			compileSchemaGrammar({
+				type: ['array', 'object'],
+				items: { type: 'string', maxLength: 3 },
+				maxItems: 2,
+				uniqueItems: true,
+			}),
+		)
+		expect(isInferError(arrayOrObjectError) && arrayOrObjectError.code).toBe('ARGUMENT')
+		expect(isInferError(arrayOrObjectError) && arrayOrObjectError.context?.['unsatisfiable']).toBe(
+			undefined,
+		)
+		const badLengthError = captureError(() =>
+			compileSchemaGrammar({ type: ['string', 'null'], minLength: 5, maxLength: 2 }),
+		)
+		expect(isInferError(badLengthError) && badLengthError.code).toBe('ARGUMENT')
+		expect(isInferError(badLengthError) && badLengthError.message).toContain(
+			'minLength (5) exceeds maxLength (2)',
+		)
+		expect(
+			captureError(() => compileSchemaGrammar({ type: ['string', 'null'], propertyNames: 'bad' })),
+		).toMatchObject({ code: 'ARGUMENT' })
+		const unionOverride = compileSchemaGrammar({
+			type: ['string', 'null'],
+			anyOf: [{ type: 'boolean' }],
+		})
+		expect(unionOverride.nodes[unionOverride.root]?.form).toBe('boolean')
+		for (const badType of [[], [1], ['bogus']]) {
+			const error = captureError(() => compileSchemaGrammar({ type: badType }))
+			expect(isInferError(error) && error.code).toBe('ARGUMENT')
+		}
+	})
 })

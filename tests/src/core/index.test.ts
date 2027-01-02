@@ -805,6 +805,7 @@ describe('src core entry', () => {
 				'stepAdamW',
 				'SCHEMA_FORCE_LIMIT',
 				'SCHEMA_GRAMMAR_CACHE',
+				'SCHEMA_GRAMMAR_KEYWORDS',
 				'SCHEMA_SPACE_LIMIT',
 				'TEMPLATE_TREE_CACHE',
 				'buildSchemaKey',
@@ -1180,6 +1181,7 @@ describe('src core entry', () => {
 				'REPETITION_SPAN_LIMIT',
 				'isProseMaskState',
 				'scanRepetition',
+				'sanitizeToolSchema',
 			].toSorted(),
 		)
 	})

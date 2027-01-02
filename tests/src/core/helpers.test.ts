@@ -176,7 +176,10 @@ import {
 	importShards,
 	importTensors,
 	interleaveRotary,
+	compileSchemaGrammar,
 	isInferError,
+	sanitizeToolSchema,
+	SCHEMA_GRAMMAR_KEYWORDS,
 	KERNEL_PAGES,
 	InferError,
 	listLlamaTensors,
@@ -25460,5 +25463,181 @@ describe('scanRepetition', () => {
 		}
 		expect(scanRepetition('| err | '.repeat(40))?.form).toBe('cycle')
 		expect(scanRepetition('foo bar '.repeat(3))?.form).toBe('cycle')
+	})
+})
+
+describe('sanitizeToolSchema', () => {
+	it('preserves empty and malformed not while dropping non-empty not without recursing', () => {
+		const badNot = sanitizeToolSchema({ not: 'bad' })
+		expect(badNot.dropped).toStrictEqual([])
+		expect(badNot.closed).toStrictEqual([])
+		expect(
+			isInferError(captureError(() => compileSchemaGrammar(badNot.schema))) &&
+				captureError(() => compileSchemaGrammar(badNot.schema)),
+		).toMatchObject({ code: 'ARGUMENT' })
+
+		const emptyNot = sanitizeToolSchema({ not: {} })
+		expect(emptyNot.dropped).toStrictEqual([])
+		expect(emptyNot.closed).toStrictEqual([])
+		expect(captureError(() => compileSchemaGrammar(emptyNot.schema))).toMatchObject({
+			code: 'ARGUMENT',
+			context: { unsatisfiable: true },
+		})
+
+		const nonEmptyNot = sanitizeToolSchema({
+			type: 'string',
+			not: { type: 'string', format: 'date', properties: { x: { type: 'string' } } },
+		})
+		expect(nonEmptyNot.dropped).toStrictEqual([{ path: '', keyword: 'not' }])
+		expect(nonEmptyNot.closed).toStrictEqual([])
+		expect(compileSchemaGrammar(nonEmptyNot.schema).nodes[0]?.form).toBe('string')
+	})
+
+	it('keeps propertyNames fail-fast and never closes maps whose propertyNames were stripped', () => {
+		const patternMap = sanitizeToolSchema({
+			properties: { a: { type: 'string' } },
+			propertyNames: { pattern: '^[a-z]+$' },
+		})
+		expect(patternMap.dropped).toStrictEqual([{ path: 'propertyNames', keyword: 'pattern' }])
+		expect(patternMap.closed).toStrictEqual([])
+		expect(patternMap.schema).not.toHaveProperty('propertyNames')
+		const mapGrammar = compileSchemaGrammar(patternMap.schema)
+		const mapNode = mapGrammar.nodes[mapGrammar.root]
+		expect(mapNode?.form === 'object' && mapNode.additional !== false).toBe(true)
+
+		const badNames = sanitizeToolSchema({ type: 'object', propertyNames: 'bad' })
+		expect(badNames.dropped).toStrictEqual([])
+		expect(captureError(() => compileSchemaGrammar(badNames.schema))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+
+		const badMaxLen = sanitizeToolSchema({ type: 'object', propertyNames: { maxLength: -1 } })
+		expect(badMaxLen.dropped).toStrictEqual([])
+		expect(captureError(() => compileSchemaGrammar(badMaxLen.schema))).toMatchObject({
+			code: 'ARGUMENT',
+		})
+	})
+
+	it('closes eligible root and nested objects with empty-string root sentinel and enforces all guards pre-strip', () => {
+		const rootClosed = sanitizeToolSchema({
+			type: 'object',
+			properties: { a: { type: 'string' } },
+			required: ['a'],
+		})
+		expect(rootClosed.closed).toStrictEqual([''])
+		const rootGrammar = compileSchemaGrammar(rootClosed.schema)
+		const rootNode = rootGrammar.nodes[rootGrammar.root]
+		expect(rootNode?.form === 'object' && rootNode.additional === false).toBe(true)
+
+		const nestedClosed = sanitizeToolSchema({
+			type: 'object',
+			additionalProperties: true,
+			properties: { child: { type: 'object', properties: { id: { type: 'string' } } } },
+		})
+		expect(nestedClosed.closed).toStrictEqual(['properties.child'])
+
+		const ownUndefinedAdditional = sanitizeToolSchema({
+			type: 'object',
+			properties: { a: { type: 'string' } },
+			additionalProperties: undefined,
+		})
+		expect(ownUndefinedAdditional.closed).toStrictEqual([])
+
+		const ownUndefinedNames = sanitizeToolSchema({
+			type: 'object',
+			properties: { a: { type: 'string' } },
+			propertyNames: undefined,
+		})
+		expect(ownUndefinedNames.closed).toStrictEqual([])
+
+		const nonObjectType = sanitizeToolSchema({
+			type: 'string',
+			properties: { a: { type: 'string' } },
+		})
+		expect(nonObjectType.closed).toStrictEqual([])
+
+		const blockers: ReadonlyArray<Record<string, unknown>> = [
+			{ patternProperties: { '^x-': { type: 'string' } } },
+			{ allOf: [{ type: 'object' }] },
+			{ $ref: '#/$defs/item' },
+			{ if: { type: 'object' } },
+			{ then: { type: 'object' } },
+			{ else: { type: 'object' } },
+			{ unevaluatedProperties: false },
+			{ anyOf: [{ type: 'object' }] },
+			{ oneOf: [{ type: 'object' }] },
+			{ enum: [{ a: 'x' }] },
+			{ const: { a: 'x' } },
+			{ required: ['missing'] },
+		]
+		for (const extra of blockers) {
+			const result = sanitizeToolSchema({
+				type: 'object',
+				properties: { a: { type: 'string' } },
+				...extra,
+			})
+			expect(result.closed).toStrictEqual([])
+		}
+	})
+
+	it('recurses into items and prefixItems, preserves nested type arrays, and shares SCHEMA_GRAMMAR_KEYWORDS', () => {
+		expect(SCHEMA_GRAMMAR_KEYWORDS).toStrictEqual([
+			'pattern',
+			'format',
+			'multipleOf',
+			'allOf',
+			'$ref',
+			'if',
+			'then',
+			'else',
+			'dependentRequired',
+			'minProperties',
+			'contains',
+			'unevaluatedProperties',
+		])
+
+		const itemsResult = sanitizeToolSchema({
+			type: 'array',
+			items: {
+				type: 'object',
+				properties: { url: { type: 'string', pattern: '^https://' } },
+			},
+		})
+		expect(itemsResult.dropped).toStrictEqual([
+			{ path: 'items.properties.url', keyword: 'pattern' },
+		])
+		expect(itemsResult.closed).toStrictEqual(['items'])
+
+		const prefixResult = sanitizeToolSchema({
+			type: 'array',
+			prefixItems: [
+				{
+					type: 'object',
+					properties: { day: { type: 'string', format: 'date' } },
+				},
+			],
+		})
+		expect(prefixResult.dropped).toStrictEqual([
+			{ path: 'prefixItems[0].properties.day', keyword: 'format' },
+		])
+		expect(prefixResult.closed).toStrictEqual(['prefixItems[0]'])
+
+		const nestedTypeArray = sanitizeToolSchema({
+			type: 'object',
+			properties: { label: { type: ['string', 'null'] } },
+		})
+		expect(nestedTypeArray.closed).toStrictEqual([''])
+		const nestedGrammar = compileSchemaGrammar(nestedTypeArray.schema)
+		const nestedRoot = nestedGrammar.nodes[nestedGrammar.root]
+		expect(nestedRoot?.form).toBe('object')
+		const labelNodeIndex =
+			nestedRoot?.form === 'object' ? nestedRoot.properties[0]?.node : undefined
+		const labelNode = labelNodeIndex === undefined ? undefined : nestedGrammar.nodes[labelNodeIndex]
+		expect(labelNode?.form).toBe('union')
+		const branchForms =
+			labelNode?.form === 'union'
+				? labelNode.branches.map((idx) => nestedGrammar.nodes[idx]?.form)
+				: []
+		expect(branchForms).toStrictEqual(['string', 'null'])
 	})
 })

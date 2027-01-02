@@ -3164,6 +3164,30 @@ export const PROVIDER_MASK_CACHE = 16
 export const SCHEMA_GRAMMAR_CACHE = 64
 
 /**
+ * Lists the JSON Schema constraint keywords refused by `compileSchemaGrammar` and stripped by
+ * `sanitizeToolSchema`.
+ *
+ * @example
+ * ```ts
+ * SCHEMA_GRAMMAR_KEYWORDS.includes('format') // true
+ * ```
+ */
+export const SCHEMA_GRAMMAR_KEYWORDS: readonly string[] = Object.freeze([
+	'pattern',
+	'format',
+	'multipleOf',
+	'allOf',
+	'$ref',
+	'if',
+	'then',
+	'else',
+	'dependentRequired',
+	'minProperties',
+	'contains',
+	'unevaluatedProperties',
+])
+
+/**
  * Holds the maximum number of compiled chat template AST trees retained by `ChatTemplate`'s
  * bounded LRU template-tree cache.
  *

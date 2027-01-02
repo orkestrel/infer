@@ -252,6 +252,9 @@ import type {
 	VAEArchitecture,
 	MaskFrame,
 	RepetitionFinding,
+	SchemaDocument,
+	ToolSchemaDrop,
+	ToolSchemaResult,
 } from './types.js'
 import type { THREAD_OPCODES } from './constants.js'
 import type { WGSLProgram, WGSLStruct } from '@orkestrel/wgsl'
@@ -477,6 +480,7 @@ import {
 	REPETITION_PERIOD_LIMIT,
 	REPETITION_RUN_LIMIT,
 	REPETITION_SPAN_LIMIT,
+	SCHEMA_GRAMMAR_KEYWORDS,
 } from './constants.js'
 import { headRecordContract } from './contracts.js'
 import { isInferError, InferError } from './errors.js'
@@ -51230,4 +51234,168 @@ export function renderClosureStateKey(
 	held: ClosureMaskState['held'],
 ): string {
 	return `${phase}|${innerKey}|${branch === undefined ? '-' : String(branch)}|${JSON.stringify(frames)}|${JSON.stringify(names)}|${JSON.stringify(held)}`
+}
+
+/**
+ * Strips JSON Schema keywords refused by `compileSchemaGrammar` and closes eligible object nodes
+ * while reporting every dropped keyword and closed path.
+ *
+ * @remarks
+ * Leaves array-valued `type` untouched for `compileSchemaGrammar` to distribute whole-node.
+ * Drops `not` whole only when it is a non-empty plain record, without recursing into `not`, so
+ * empty `not: {}` and non-record `not` values still fail fast with `ARGUMENT`. Keeps non-object
+ * `propertyNames` and `propertyNames.maxLength` untouched for fail-fast validation while stripping
+ * other `propertyNames` keys. Evaluates every object-closure guard condition on the input node
+ * before stripping, using own-key checks for `additionalProperties`, `propertyNames`, and closure
+ * blockers (`anyOf`, `oneOf`, `enum`, `const`, `allOf`, `$ref`, `if`, `then`, `else`,
+ * `unevaluatedProperties`, `patternProperties`), and uses `''` as the root sentinel in both
+ * `dropped` and `closed`.
+ *
+ * Callers must run post-generation validation (such as an `@orkestrel/tool` contract door)
+ * whenever `dropped.length > 0` or whenever runtime `format`, `pattern`, or `not` enforcement
+ * matters. `compileSchemaGrammar` also silently ignores non-empty `not` objects, sibling keywords
+ * beside `anyOf`/`oneOf`, and keywords outside `SCHEMA_GRAMMAR_KEYWORDS` (such as
+ * `patternProperties`).
+ *
+ * @param schema - The JSON Schema document to prepare for `compileSchemaGrammar`
+ * @returns The sanitized schema together with every dropped keyword and closed object path
+ *
+ * @example
+ * ```ts
+ * const prepared = sanitizeToolSchema({
+ * 	type: 'object',
+ * 	properties: { url: { type: 'string', format: 'uri' } },
+ * })
+ * prepared.dropped // [{ path: 'properties.url', keyword: 'format' }]
+ * prepared.closed // ['']
+ * ```
+ */
+export function sanitizeToolSchema(schema: SchemaDocument): ToolSchemaResult {
+	const input: unknown = schema
+	if (!isRecord(input)) {
+		return { schema, dropped: [], closed: [] }
+	}
+	const inputProps = input['properties']
+	const inputType = input['type']
+	const hasObjectType =
+		!Object.hasOwn(input, 'type') ||
+		inputType === 'object' ||
+		(isArray(inputType) && inputType.includes('object'))
+	const closureBlockers: readonly string[] = [
+		'anyOf',
+		'oneOf',
+		'enum',
+		'const',
+		'allOf',
+		'$ref',
+		'if',
+		'then',
+		'else',
+		'unevaluatedProperties',
+		'patternProperties',
+	]
+	const hasClosureBlocker = closureBlockers.some((keyword) => Object.hasOwn(input, keyword))
+	const requiredRaw = input['required']
+	const allRequiredPresent =
+		!isArray(requiredRaw) ||
+		(isRecord(inputProps) &&
+			requiredRaw.every((item) => !isString(item) || Object.hasOwn(inputProps, item)))
+	const shouldClose =
+		isRecord(inputProps) &&
+		!Object.hasOwn(input, 'additionalProperties') &&
+		!Object.hasOwn(input, 'propertyNames') &&
+		hasObjectType &&
+		!hasClosureBlocker &&
+		allRequiredPresent
+	const output: Record<string, unknown> = {}
+	const dropped: ToolSchemaDrop[] = []
+	const closed: string[] = []
+	for (const [key, value] of Object.entries(input)) {
+		if (SCHEMA_GRAMMAR_KEYWORDS.includes(key)) {
+			dropped.push({ path: '', keyword: key })
+		} else if (key === 'not') {
+			if (isRecord(value) && Object.keys(value).length > 0) {
+				dropped.push({ path: '', keyword: 'not' })
+			} else {
+				output['not'] = value
+			}
+		} else if (key === 'propertyNames') {
+			if (!isRecord(value)) {
+				output['propertyNames'] = value
+			} else {
+				const keptNames: Record<string, unknown> = {}
+				for (const [propKey, propValue] of Object.entries(value)) {
+					if (propKey === 'maxLength') {
+						keptNames[propKey] = propValue
+					} else {
+						dropped.push({ path: 'propertyNames', keyword: propKey })
+					}
+				}
+				if (Object.keys(keptNames).length > 0) {
+					output['propertyNames'] = keptNames
+				}
+			}
+		} else if (key === 'properties' && isRecord(value)) {
+			const nextProps: Record<string, unknown> = {}
+			for (const [propName, propSchema] of Object.entries(value)) {
+				if (isRecord(propSchema)) {
+					const segment = `properties.${propName}`
+					const sub = sanitizeToolSchema(propSchema)
+					nextProps[propName] = sub.schema
+					for (const item of sub.dropped) {
+						dropped.push({
+							path: item.path === '' ? segment : `${segment}.${item.path}`,
+							keyword: item.keyword,
+						})
+					}
+					for (const item of sub.closed) {
+						closed.push(item === '' ? segment : `${segment}.${item}`)
+					}
+				} else {
+					nextProps[propName] = propSchema
+				}
+			}
+			output['properties'] = nextProps
+		} else if ((key === 'additionalProperties' || key === 'items') && isRecord(value)) {
+			const sub = sanitizeToolSchema(value)
+			output[key] = sub.schema
+			for (const item of sub.dropped) {
+				dropped.push({
+					path: item.path === '' ? key : `${key}.${item.path}`,
+					keyword: item.keyword,
+				})
+			}
+			for (const item of sub.closed) {
+				closed.push(item === '' ? key : `${key}.${item}`)
+			}
+		} else if ((key === 'prefixItems' || key === 'anyOf' || key === 'oneOf') && isArray(value)) {
+			const nextItems: unknown[] = []
+			for (const [index, entry] of value.entries()) {
+				if (isRecord(entry)) {
+					const segment = `${key}[${String(index)}]`
+					const sub = sanitizeToolSchema(entry)
+					nextItems.push(sub.schema)
+					for (const item of sub.dropped) {
+						dropped.push({
+							path: item.path === '' ? segment : `${segment}.${item.path}`,
+							keyword: item.keyword,
+						})
+					}
+					for (const item of sub.closed) {
+						closed.push(item === '' ? segment : `${segment}.${item}`)
+					}
+				} else {
+					nextItems.push(entry)
+				}
+			}
+			output[key] = nextItems
+		} else {
+			output[key] = value
+		}
+	}
+	if (shouldClose) {
+		output['additionalProperties'] = false
+		closed.push('')
+	}
+	return { schema: output, dropped, closed }
 }

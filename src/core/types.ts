@@ -7641,6 +7641,44 @@ export interface SchemaGrammar {
 }
 
 /**
+ * Records one JSON Schema keyword dropped while preparing a tool schema for
+ * `compileSchemaGrammar`.
+ *
+ * @example
+ * ```ts
+ * const drop: ToolSchemaDrop = { path: 'properties.url', keyword: 'format' }
+ * ```
+ */
+export interface ToolSchemaDrop {
+	/** Holds the dotted or bracketed path to the node, with `''` naming the root schema. */
+	readonly path: string
+	/** Holds the removed JSON Schema keyword name. */
+	readonly keyword: string
+}
+
+/**
+ * Holds a sanitized tool schema together with the keywords dropped and object paths closed so
+ * callers can decide whether post-generation validation is required.
+ *
+ * @example
+ * ```ts
+ * const result: ToolSchemaResult = {
+ * 	schema: { type: 'object', properties: {}, additionalProperties: false },
+ * 	dropped: [],
+ * 	closed: [''],
+ * }
+ * ```
+ */
+export interface ToolSchemaResult {
+	/** Holds the sanitized schema ready for `compileSchemaGrammar`. */
+	readonly schema: SchemaDocument
+	/** Holds every keyword stripped from the input schema, in traversal order. */
+	readonly dropped: readonly ToolSchemaDrop[]
+	/** Holds every object path where `additionalProperties: false` was injected, with `''` for root. */
+	readonly closed: readonly string[]
+}
+
+/**
  * Describes what a UTF-8 lead byte requires of the bytes after it: the continuation count, the
  * lowest and highest value of the next byte, and whether the character takes a surrogate pair.
  *

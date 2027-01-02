@@ -11,8 +11,9 @@ import {
 	isRecord,
 	isSafeInteger,
 	isString,
+	JSON_SCHEMA_TYPES,
 } from '@orkestrel/contract'
-import { SCHEMA_GRAMMAR_CACHE, UTF8_ENCODER } from './constants.js'
+import { SCHEMA_GRAMMAR_CACHE, SCHEMA_GRAMMAR_KEYWORDS, UTF8_ENCODER } from './constants.js'
 import { isInferError, InferError } from './errors.js'
 import { buildKernel, buildSchemaKey } from './helpers.js'
 import { isSchemaGrammar } from './validators.js'
@@ -58,15 +59,22 @@ export function compileKernel(strict: boolean, shared: boolean): WebAssembly.Mod
  * Supports `object` (`properties`, `required`, `additionalProperties`), `array` (`items`,
  * `prefixItems`, `minItems`, `maxItems`), `string` (`minLength`, `maxLength`), `number` and
  * `integer` (`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`), `boolean`, `null`,
- * `const`, `enum`, `anyOf`, `oneOf`, and unconstrained `{}` schemas. Contradictory bounds, empty
- * `enum`/`anyOf`/`oneOf`/`prefixItems`, unsupported constraint keywords (`pattern`, `format`,
+ * `const`, `enum`, `anyOf`, `oneOf`, array-valued `type` (distributed whole-node across unique
+ * members when `anyOf` and `oneOf` are absent), and unconstrained `{}` schemas. Contradictory
+ * bounds, empty `enum`/`anyOf`/`oneOf`/`prefixItems`, empty/non-string/unknown `type` arrays,
+ * unsupported constraint keywords listed in `SCHEMA_GRAMMAR_KEYWORDS` (`pattern`, `format`,
  * `multipleOf`, `allOf`, `$ref`, `if`, `then`, `else`, `dependentRequired`, `minProperties`,
  * `contains`, `unevaluatedProperties`), `uniqueItems` outside bounded string arrays with finite
- * `maxItems` and item `maxLength` (or paired with `prefixItems`), non-`maxLength` `propertyNames`
+ * `maxItems` and item `maxLength` (or paired with `prefixItems`, throwing `ARGUMENT` without
+ * `unsatisfiable: true` when paired with an `object` branch), non-`maxLength` `propertyNames`
  * keywords,
  * unsatisfiable `not: {}`, `maxProperties` below `required.length`, required keys longer than
  * `propertyNames.maxLength`, or `required` keys absent from `properties` under
  * `additionalProperties: false` throw `InferError` with code `'ARGUMENT'`.
+ *
+ * Non-empty `not` objects, sibling keywords beside `anyOf`/`oneOf` (including validated `type`
+ * arrays), and keywords outside `SCHEMA_GRAMMAR_KEYWORDS` (such as `patternProperties`) are
+ * ignored silently by the compiler.
  *
  * An object node lists its properties in the order `properties` enumerates them, which is the order
  * `SchemaMask` writes them in, so two schemas that differ only in that order compile to two
@@ -124,32 +132,40 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 			return cached
 		}
 	}
-	const declaredType = candidate['type']
-	const validTypes = ['null', 'boolean', 'object', 'array', 'number', 'integer', 'string'] as const
-	if (
-		declaredType !== undefined &&
-		(!isString(declaredType) || !validTypes.some((name) => name === declaredType))
-	) {
-		throw new InferError(
-			`A schema grammar refuses unsupported JSON Schema type ${JSON.stringify(declaredType)}.`,
-			{ code: 'ARGUMENT', context: { type: declaredType } },
-		)
+	const declaredTypeRaw = candidate['type']
+	const validTypeList: readonly string[] = JSON_SCHEMA_TYPES
+	if (declaredTypeRaw !== undefined) {
+		if (isString(declaredTypeRaw)) {
+			if (!validTypeList.includes(declaredTypeRaw)) {
+				throw new InferError(
+					`A schema grammar refuses unsupported JSON Schema type ${JSON.stringify(declaredTypeRaw)}.`,
+					{ code: 'ARGUMENT', context: { type: declaredTypeRaw } },
+				)
+			}
+		} else if (isArray(declaredTypeRaw)) {
+			if (
+				declaredTypeRaw.length === 0 ||
+				!declaredTypeRaw.every((name) => isString(name) && validTypeList.includes(name))
+			) {
+				throw new InferError(
+					`A schema grammar refuses unsupported JSON Schema type ${JSON.stringify(declaredTypeRaw)}.`,
+					{ code: 'ARGUMENT', context: { type: declaredTypeRaw } },
+				)
+			}
+		} else {
+			throw new InferError(
+				`A schema grammar refuses unsupported JSON Schema type ${JSON.stringify(declaredTypeRaw)}.`,
+				{ code: 'ARGUMENT', context: { type: declaredTypeRaw } },
+			)
+		}
 	}
-	const unsupportedKeywords = [
-		'pattern',
-		'format',
-		'multipleOf',
-		'allOf',
-		'$ref',
-		'if',
-		'then',
-		'else',
-		'dependentRequired',
-		'minProperties',
-		'contains',
-		'unevaluatedProperties',
-	] as const
-	for (const keyword of unsupportedKeywords) {
+	const declaredTypes: readonly string[] = isArray(declaredTypeRaw)
+		? Array.from(new Set(declaredTypeRaw.filter(isString)))
+		: isString(declaredTypeRaw)
+			? [declaredTypeRaw]
+			: []
+	const declaredType = declaredTypes.length === 1 ? declaredTypes[0] : undefined
+	for (const keyword of SCHEMA_GRAMMAR_KEYWORDS) {
 		if (Object.hasOwn(candidate, keyword)) {
 			throw new InferError(
 				`A schema grammar refuses unsupported JSON Schema keyword ${JSON.stringify(keyword)}.`,
@@ -326,7 +342,13 @@ export function compileSchemaGrammar(schema: SchemaDocument): SchemaGrammar {
 	const compiled: { grammar: SchemaGrammar } = {
 		grammar: Object.freeze({ root: 0, nodes: Object.freeze([Object.freeze({ form: 'any' })]) }),
 	}
-	const unionRaw = candidate['anyOf'] ?? candidate['oneOf']
+	const explicitUnion = candidate['anyOf'] ?? candidate['oneOf']
+	const unionRaw =
+		explicitUnion !== undefined
+			? explicitUnion
+			: declaredTypes.length > 1
+				? declaredTypes.map((member) => ({ ...candidate, type: member }))
+				: undefined
 	if (unionRaw !== undefined) {
 		if (!isArray(unionRaw)) {
 			throw new InferError('A schema grammar requires `anyOf` and `oneOf` to be arrays.', {
